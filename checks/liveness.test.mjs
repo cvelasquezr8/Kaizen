@@ -1619,6 +1619,20 @@ test('a failure in a session with no Kaizen line still counts', async () => {
   assert.match(r.summary, HOOKLESS_NOTE);
 });
 
+// Any session can run the turns command with no hook at all, so its line says nothing about the hooks.
+test('a line of the turns command does not make a session one that ran with the hooks', async () => {
+  const short = run1('turns', null, hours(2), 'probe'); // scalar fields only: read by the quick pattern
+  const written = { ...short, command: 'claim', result: 'failed', entries: [], sessions: 0 }; // as the command writes it: parsed
+  for (const [path_, turns] of [['quick', short], ['parsed', written]]) {
+    const r = await run(g1World({ triggers: G1_PLAIN, logs: { runs: [...HOOKED, run1('g1', 't1', hours(3)), turns] }, transcripts: { [S]: bash('t1', hours(3)), probe } }));
+    assert.equal(lineOf(r, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(hours(3))})`, path_);
+    assert.match(r.summary, HOOKLESS_NOTE, path_);
+    // It still counts as a run of its own component.
+    const own = await run(world({ comps: ['tool:turns'], triggers: { 'tool:turns': { trigger: 'session', evidence: 'runs', maxAgeDays: 7 } }, logs: { runs: [turns] }, transcripts: { probe: [prompt('probe', hours(2), 'p1')] } }));
+    assert.equal(state(own, 'tool:turns'), 'OK', path_);
+  }
+});
+
 // memcheck-release is a PostToolUse hook: no PreToolUse matcher says which calls it answers, so only its runs show it is live.
 test('the shipped memcheck-release entry is judged by its runs', async () => {
   const id = 'hook:memcheck-release';

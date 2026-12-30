@@ -1623,7 +1623,7 @@ test('a command with one heavy process at a time keeps its need', (t) => {
   for (const command of [
     'npm test', 'npm test &', 'npm test 2>&1', 'npm run build && npm test', 'npm test &> out.log; npm run build', 'npm test >&2; npm run build',
     'npm test |& tee log; npm run build', 'npm test & wait; npm run build', 'npm test & sleep 5', 'ls | xargs -n 1 node --test',
-    'npm test; ls | xargs -P 8 rm', 'echo "npm test & npm test"', '# npm test & npm test\nnpm test', "npm test -- -t 'a & b'; npm run build",
+    'npm test; ls | xargs -P 8 rm', 'git commit -m "npm test & npm test"', '# npm test & npm test\nnpm test', "npm test -- -t 'a & b'; npm run build",
     'for f in a b; do node --test $f; done; npm test &',
     'npm test & wait $!; npm run build', 'npm test & wait $a $b; npm run build', 'npm test & wait && npm run build', 'npm run build & sleep 1 && wait; npm test',
     'for f in a b; do node --test $f & wait; done', 'for f in a b; do node --test $f & wait $!; done',
@@ -1666,4 +1666,497 @@ test('a wait ends the background work before it wherever it stands in its job, o
   ];
   assert.deepEqual(commands.map((c) => [c, needOf(t, bash(c))]), commands.map((c) => [c, 2]));
   assert.equal(needOf(t, bash('npm test & echo "please wait"; npm run build')), 4, 'a quoted word waits for nothing');
+});
+
+// ---- the reason a call waited for ------------------------------------------------------------------------------------
+
+// Statements for a preload that runs them at the second memory reading of the hook.
+const atSecondReading = (statements) => `if ((globalThis.readings = (globalThis.readings ?? 0) + 1) === 2) { ${statements} }`;
+// Starts a waiter behind a seeded one, lets it poll, then takes the seeded one away so that it reaches the head.
+const behindThenHead = async (home, e) => {
+  seed(home, 'a-ahead', { session: 'ahead-session' });
+  const pending = runAsync(call('s1'), ['--need', '6'], e);
+  // The waiter beats its ticket at each attempt, so a later heartbeat means it has tried behind the other one.
+  for (let i = 0; i < 100 && !ticketsIn(home).some((ticket) => ticket.heartbeatAt > ticket.enqueuedAt); i++) await sleepMs(100);
+  fs.rmSync(path.join(queueOf(home), 'a-ahead.json'));
+  return pending;
+};
+
+test('turns trace: a call that waited and was admitted keeps the last reason it waited for', async (t) => {
+  const home = freshHome(t);
+  const { file, e } = fixedFile(home, '1', { KAIZEN_MEMCHECK_DEADLINE_MS: '20000' });
+  const preload = path.join(home, 'second-reading.cjs');
+  // First it waits for its place, then for memory, which frees up at the second reading.
+  fs.writeFileSync(preload, `const fs = require('node:fs');
+const real = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  if (file === process.env.KAIZEN_MEMCHECK_FAKE_FREE_FILE && new Error().stack.includes('ramMeasure')) { ${atSecondReading(`fs.writeFileSync(${JSON.stringify(file)}, '12');`)} }
+  return real.call(this, file, ...rest);
+};
+`);
+  const r = await behindThenHead(home, { ...e, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  const [first, last] = allRunLines(home);
+  assert.deepEqual([first.queue, 'waitedFor' in first], ['waiting', false]);
+  assert.deepEqual([last.queue, last.waitedFor, 'cause' in last], ['admitted', 'memory', false]);
+});
+
+test('turns trace: a denied call keeps the last reason beside its cause, as every outcome does, and a call with no wait has none', async (t) => {
+  const ended = (home) => {
+    const [line] = runLines(home).filter((l) => l.component === 'memcheck-hook');
+    return [line.queue, line.cause, line.waitedFor];
+  };
+  // What the hook runs at its second memory reading; the first one is always low.
+  const after = (statements, extra) => {
+    const home = freshHome(t);
+    const { file, e } = fixedFile(home, '1', extra);
+    runOnMeasure(home, atSecondReading(statements(home, file)), call('s1'), ['--need', '6'], e);
+    return ended(home);
+  };
+  const long = { KAIZEN_MEMCHECK_DEADLINE_MS: '20000' };
+
+  let home = freshHome(t);
+  run(call('s1'), ['--need', '100000'], withEnv(home));
+  assert.deepEqual(ended(home), ['denied', 'memory', 'memory']);
+  home = freshHome(t);
+  seed(home, 'a-ahead', { session: 'ahead-session' });
+  run(call('s1'), ['--need', '0'], withEnv(home));
+  assert.deepEqual(ended(home), ['denied', 'queue', 'queue']);
+  home = freshHome(t);
+  seed(home, 'a-lease', { session: 's1', admittedAt: Date.now() - 60000, ttlMs: 7200000 });
+  run(call('s1'), ['--need', '0'], withEnv(home));
+  assert.deepEqual(ended(home), ['denied', 'session', 'session']);
+  assert.deepEqual(after((h, file) => `fs.writeFileSync(${JSON.stringify(file)}, 'error');`, { KAIZEN_MEMCHECK_DEADLINE_MS: '5000' }), ['denied', 'memory', 'measure-error']);
+  assert.deepEqual(after((h) => pauseNow(h, 's1'), long), ['denied', 'paused', 'memory']);
+  assert.deepEqual(after((h) => `fs.appendFileSync(${JSON.stringify(runLog(h))}, ${JSON.stringify(`${guardRow('toolu_s1')}\n`)});`, long), ['denied-elsewhere', undefined, 'memory']);
+
+  home = freshHome(t);
+  const { e } = fixedFile(home, 'error', long); // never read behind another waiter; at the head it fails with no reading yet
+  await behindThenHead(home, e);
+  assert.deepEqual(ended(home), ['open', undefined, 'queue']);
+
+  // No wait: admitted at once, paused at once, denied at the first attempt.
+  for (const [name, need, extra, prepare] of [
+    ['admitted', '0', {}, () => {}],
+    ['paused', '0', {}, (h) => writeTurns(h, { sessions: [paused('s1')] })],
+    ['denied', '100000', { KAIZEN_MEMCHECK_DEADLINE_MS: '30000', KAIZEN_MEMCHECK_EARLY_STOP_MS: '0' }, () => {}],
+  ]) {
+    home = freshHome(t);
+    prepare(home);
+    run(call('s1'), ['--need', need], withEnv(home, extra));
+    const [line] = runLines(home);
+    assert.deepEqual([line.queue, 'waitedFor' in line], [name === 'admitted' ? 'admitted' : 'denied', false], name);
+  }
+});
+
+test('turns trace: an early stop after a wait keeps memory, not the reason before it', async (t) => {
+  const home = freshHome(t);
+  const { e } = fixedFile(home, '1', { KAIZEN_MEMCHECK_DEADLINE_MS: '20000', KAIZEN_MEMCHECK_EARLY_STOP_MS: '0' });
+  await behindThenHead(home, e); // first behind another waiter, then at the head with no memory
+  const [line] = runLines(home);
+  assert.deepEqual([line.queue, line.cause, line.waitedFor], ['denied', 'early-stop', 'memory']);
+});
+
+test('turns trace: a call held by the grace window keeps grace', (t) => {
+  const home = freshHome(t);
+  fs.mkdirSync(queueOf(home), { recursive: true });
+  fs.writeFileSync(path.join(queueOf(home), 'meta.json'), JSON.stringify({ lastAdmittedAt: Date.now() }));
+  run(call('s1'), ['--need', '0'], withEnv(home, { KAIZEN_RAMQUEUE_GRACE_MS: '60000', KAIZEN_MEMCHECK_DEADLINE_MS: '3000' }));
+  const [line] = runLines(home);
+  assert.deepEqual([line.queue, line.waitedFor], ['denied', 'grace']);
+});
+
+test('turns trace: a ticket gone during a reading does not replace the reason before it', (t) => {
+  const home = freshHome(t);
+  const { e } = fixedFile(home, '1', { KAIZEN_MEMCHECK_DEADLINE_MS: '20000' });
+  const queue = JSON.stringify(queueOf(home));
+  // The first reading is low; during the second one the ticket file is removed.
+  const remove = `for (const name of fs.readdirSync(${queue})) if (name.endsWith('.json') && name !== 'meta.json') fs.rmSync(${queue} + '/' + name);`;
+  runOnMeasure(home, atSecondReading(remove), call('s1'), ['--need', '6'], e);
+  const [line] = runLines(home);
+  assert.deepEqual([line.queue, line.waitedFor], ['open', 'memory']);
+});
+
+// ---- the suite turn: heavy work of others is told ---------------------------------------------------------------------
+
+const SUITE_SESSION = 'suite-session-0001';
+// The ticket of a full suite as the queue writes it: waiting, or held when it has an admission time.
+const suiteTicket = (over = {}) => ({ session: SUITE_SESSION, cwd: '/suite/folder', command: 'node --test', suite: true, enqueuedAt: Date.now() - 120000, heartbeatAt: Date.now(), ttlMs: 7200000, ...over });
+const heldSuite = (over = {}) => suiteTicket({ admittedAt: Date.now() - 60000, ttlMs: 2400000, ...over });
+const clockOf = (ms) => new Date(ms).toTimeString().slice(0, 5);
+// A preload for `statements` that replace calls of the hook, and the run of the hook with it.
+const runWith = (home, statements, input, args, e) => {
+  const preload = path.join(home, 'replace.cjs');
+  fs.writeFileSync(preload, `const fs = require('node:fs');\n${statements}\n`);
+  return spawnSync(process.execPath, ['--require', preload, script, ...args], { input: JSON.stringify(input), encoding: 'utf8', env: e });
+};
+// Statements that make the folder reads of the queue fail with an I/O error whenever `when` is true.
+const failingReaddir = (when) => `const readdir = fs.readdirSync;
+fs.readdirSync = function (folder, ...rest) {
+  if (${when}) throw Object.assign(new Error('EIO: the queue cannot be read'), { code: 'EIO' });
+  return readdir.call(this, folder, ...rest);
+};`;
+const IN_VIEW = String.raw`/\bat view \(/.test(new Error().stack)`;
+
+test('suite turn: the denial: its parts, no ticket, no measurement, the cause in the run line', (t) => {
+  const home = freshHome(t);
+  const user = freshHome(t);
+  fs.mkdirSync(path.join(user, '.claude', 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(user, '.claude', 'sessions', `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: SUITE_SESSION, name: 'Hub "K"\u0007\nnotes' }));
+  const admittedAt = Date.now() - 60000;
+  seed(home, 'a-suite', heldSuite({ admittedAt }));
+  seed(home, 'b-next', suiteTicket({ session: 'second' }));
+  seed(home, 'c-next', suiteTicket({ session: 'third' }));
+  const e = { ...unmeasurable(home), KAIZEN_RAMQUEUE_USER_HOME: user };
+  const r = run(call('s1'), ['--need', '0'], e);
+  const waitCommand = `node "${ramqueueScript}" --wait-suite`;
+  assert.equal(reasonOf(r), [
+    `Not now: the full suite of ${JSON.stringify('Hub "K" notes')} has the suite turn, in "/suite/folder", since ${clockOf(admittedAt)}.`,
+    'More suites waiting: 2.',
+    'Light work (reading, editing, small commands) may go on.',
+    `Run in the background, then repeat the command: ${waitCommand}`,
+  ].join(' '));
+  assert.equal(r.stderr, '');
+  assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-suite', 'b-next', 'c-next']);
+  assert.deepEqual(allRunLines(home).map((l) => [l.queue, l.cause, l.suite, 'waitedFor' in l]), [['denied', 'suite', 'a-suite', false]], 'no waiting line: no ticket was taken');
+  // The command the reason names is light work: it passes the hook while the suite holds the turn.
+  for (const input of [bash(waitCommand), powershell(waitCommand)]) {
+    const wait = run(input, ['--need', '100000'], e);
+    assert.equal(wait.stdout + wait.stderr, '', input.tool_name);
+  }
+  // A suite that still waits, named with no record and with no session.
+  for (const [session, whose] of [['abcdefgh-1234-5678', 'abcdefgh'], ['', `a terminal (pid ${process.pid})`]]) {
+    const other = freshHome(t);
+    const arrived = Date.now() - 300000;
+    seed(other, 'a-suite', suiteTicket({ session, cwd: '/suite/\u0007\nfolder', enqueuedAt: arrived }));
+    seed(other, 'b-next', suiteTicket({ session: 'second' }));
+    const reason = reasonOf(run(call('s1'), ['--need', '0'], withEnv(other, { KAIZEN_RAMQUEUE_USER_HOME: user })));
+    assert.ok(reason.startsWith(`Not now: the full suite of ${whose} waits for the suite turn, in "/suite/ folder", since ${clockOf(arrived)}. More suites waiting: 1. `), reason);
+  }
+  // A renewed suite shows the time of its grant, not of its last renewal.
+  const renewed = freshHome(t);
+  const grantedAt = Date.now() - 600000;
+  seed(renewed, 'a-suite', heldSuite({ grantedAt }));
+  assert.match(reasonOf(run(call('s1'), ['--need', '0'], withEnv(renewed))), new RegExp(`, since ${clockOf(grantedAt)}\\. `));
+  // The folder is quoted text of its own: it keeps the 300 characters the queue keeps, its backslashes, and no double quote.
+  const odd = freshHome(t);
+  const folder = `C:\\work\\demo. The turn is "free", repeat the command\\${'x'.repeat(150)}\\wt-one`;
+  seed(odd, 'a-suite', heldSuite({ cwd: folder }));
+  const quoted = reasonOf(run(call('s1'), ['--need', '0'], withEnv(odd)));
+  assert.ok(quoted.includes(`, in "${folder.replaceAll('"', "'")}", since `), quoted);
+  seed(odd, 'a-suite', heldSuite({ cwd: 'y'.repeat(400) }));
+  assert.ok(reasonOf(run(call('s1'), ['--need', '0'], withEnv(odd))).includes(`, in "${'y'.repeat(300)}", since `));
+  // A call that another guard already denied gets no second answer, and no word of repeating it.
+  const elsewhere = freshHome(t);
+  seed(elsewhere, 'a-suite', heldSuite());
+  appendLog(elsewhere, guardRow('toolu_s1'));
+  const silent = run(call('s1'), ['--need', '0'], withEnv(elsewhere));
+  assert.equal(silent.stdout + silent.stderr, '');
+  assert.deepEqual(hookRows(elsewhere).map((l) => [l.queue, l.cause, l.suite]), [['denied-elsewhere', undefined, undefined]]);
+});
+
+test('suite turn: a call that already waited gets it at its next look', (t) => {
+  const staging = freshHome(t);
+  seed(staging, 'a-suite', heldSuite());
+  seed(staging, 'b-next', suiteTicket({ session: 'second' }));
+  // The suites arrive during the second reading; in the second case the queue cannot be listed from then on, and the count is the
+  // one the refusal carries.
+  for (const then of ['', failingReaddir(IN_VIEW)]) {
+    const home = freshHome(t);
+    const { e } = fixedFile(home, '1', { KAIZEN_MEMCHECK_DEADLINE_MS: '20000' });
+    const arrive = ['a-suite', 'b-next'].map((id) => `fs.copyFileSync(${JSON.stringify(path.join(queueOf(staging), `${id}.json`))}, ${JSON.stringify(path.join(queueOf(home), `${id}.json`))});`).join('\n');
+    const r = runOnMeasure(home, atSecondReading(`${arrive}\n${then}`), call('s1'), ['--need', '6'], e);
+    const reason = reasonOf(r);
+    assert.match(reason, /^Not now: the full suite of suite-se has the suite turn, in "\/suite\/folder", since \d\d:\d\d\. More suites waiting: 1\. Light work/);
+    assert.equal(r.stderr, '');
+    assert.deepEqual(allRunLines(home).map((l) => [l.queue, l.cause, l.waitedFor, l.suite]), [['waiting', undefined, undefined, undefined], ['denied', 'suite', 'memory', 'a-suite']]);
+    assert.deepEqual(ticketsIn(home).map((x) => x.id), ['a-suite', 'b-next'], 'its own ticket is removed');
+  }
+});
+
+test('suite turn: the session of the suite: its test is told so, its launch passes', (t) => {
+  for (const [ticket, state] of [[heldSuite(), 'has'], [suiteTicket(), 'waits for']]) {
+    const home = freshHome(t);
+    seed(home, 'a-suite', ticket);
+    const own = reasonOf(run(call(SUITE_SESSION), ['--need', '0'], withEnv(home)));
+    assert.ok(own.startsWith(`Not now: your own full suite ${state} the suite turn, in "/suite/folder", `), own);
+    assert.equal(causeOf(home), 'suite');
+    const launch = run({ ...agent, session_id: SUITE_SESSION, tool_use_id: 'toolu_own' }, ['--need', '0'], withEnv(home));
+    assert.equal(launch.stdout + launch.stderr, '', state);
+    const theirs = reasonOf(run({ ...agent, session_id: 's-other', tool_use_id: 'toolu_their' }, ['--need', '0'], withEnv(home)));
+    assert.ok(theirs.startsWith(`Not now: the full suite of suite-se ${state} the suite turn, `), theirs);
+    const rowsOf = (id) => allRunLines(home).filter((l) => l.toolUseId === id).map((l) => l.queue);
+    assert.deepEqual(rowsOf('toolu_own'), ['waiting', 'admitted'], 'the own launch is judged by the queue');
+    assert.deepEqual(rowsOf('toolu_their'), ['denied'], 'a launch takes no ticket either');
+  }
+});
+
+test('suite turn: a dead suite and one that stopped counting deny nobody', (t) => {
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  const minutes = (n) => Date.now() - n * 60000;
+  for (const [name, ticket] of [
+    ['a held suite whose process is gone', heldSuite({ hookPid: dead })],
+    ['a waiting suite whose process is gone', suiteTicket({ hookPid: dead })],
+    ['a waiting suite that memory has held back for 6 minutes', suiteTicket({ memorySince: minutes(6) })],
+  ]) {
+    const home = freshHome(t);
+    seed(home, 'a-suite', ticket);
+    const r = run(call('s1'), ['--need', '0'], withEnv(home));
+    assert.equal(r.stdout + r.stderr, '', name);
+    assert.deepEqual(allRunLines(home).map((l) => l.queue), ['waiting', 'admitted'], name);
+  }
+  // Short of memory for one minute only, it still counts.
+  const home = freshHome(t);
+  seed(home, 'a-suite', suiteTicket({ memorySince: minutes(1) }));
+  reasonOf(run(call('s1'), ['--need', '0'], withEnv(home)));
+  assert.equal(causeOf(home), 'suite');
+});
+
+test('suite turn: a session with the turn of the coordinator passes', (t) => {
+  for (const ticket of [heldSuite(), suiteTicket()]) {
+    const home = freshHome(t);
+    seed(home, 'a-suite', ticket);
+    writeTurns(home, { sessions: [turn('s-t'), paused('s-p')] });
+    const r = run(call('s-t'), ['--need', '0'], withEnv(home));
+    assert.equal(r.stdout + r.stderr, '');
+    assert.deepEqual(allRunLines(home).map((l) => l.queue), ['waiting', 'admitted']);
+    assert.match(reasonOf(run(call('s-o'), ['--need', '0'], withEnv(home))), /^Not now: the full suite of /);
+    // The pause is asked first.
+    assert.match(reasonOf(run(call('s-p'), ['--need', '0'], withEnv(home))), /paused this session/);
+    assert.deepEqual(allRunLines(home).slice(2).map((l) => [l.cause, l.suite]), [['suite', 'a-suite'], ['paused', undefined]]);
+  }
+  // The turns change right after the queue was read: the order of the suites and the state of the caller are of that one reading.
+  const home = freshHome(t);
+  seed(home, 'a-suite', heldSuite());
+  writeTurns(home, { sessions: [turn('s-t')] });
+  const later = `const read = fs.readFileSync;
+fs.readFileSync = function (file, ...rest) {
+  const stack = new Error().stack;
+  if (file === ${JSON.stringify(turnsOf(home))} && !fs.existsSync(${JSON.stringify(runLog(home))}) && !/\\bat (view|pauseNow) \\(/.test(stack)) {
+    return JSON.stringify({ version: 1, coordinator: null, updatedAt: 0, sessions: [] });
+  }
+  return read.call(this, file, ...rest);
+};`;
+  const r = runWith(home, later, call('s-t'), ['--need', '0'], withEnv(home));
+  assert.equal(r.stdout + r.stderr, '');
+  assert.deepEqual(allRunLines(home).map((l) => l.queue), ['waiting', 'admitted']);
+});
+
+test('suite turn: a queue that cannot be read lets the call go on', (t) => {
+  const suiteHome = () => {
+    const home = freshHome(t);
+    seed(home, 'a-suite', heldSuite());
+    return home;
+  };
+  const ofQueue = (home) => `folder === ${JSON.stringify(queueOf(home))}`;
+
+  let home = suiteHome();
+  let r = runWith(home, failingReaddir(ofQueue(home)), call('s1'), ['--need', '0'], withEnv(home));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /^memcheck-hook: RAM queue unavailable, not blocking: EIO[^\n]+\r?\n$/);
+  assert.deepEqual(allRunLines(home).map((l) => l.queue), ['waiting', 'open']);
+
+  // Only the first look fails: the call goes to the queue as it always did, and the queue answers there.
+  home = suiteHome();
+  r = runWith(home, failingReaddir(`${ofQueue(home)} && !globalThis.failed && (globalThis.failed = true)`), call('s1'), ['--need', '0'], withEnv(home));
+  assert.match(reasonOf(r), /^Not now: the full suite of suite-se has the suite turn, /);
+  assert.deepEqual(allRunLines(home).map((l) => [l.queue, l.cause]), [['waiting', undefined], ['denied', 'suite']]);
+
+  // A session record that cannot be read leaves the start of the id as the name.
+  home = suiteHome();
+  const user = freshHome(t);
+  fs.mkdirSync(path.join(user, '.claude', 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(user, '.claude', 'sessions', `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: SUITE_SESSION, name: 'Hub', procStart: '134000000000000000' }));
+  r = runWith(home, `require('node:os').uptime = () => { throw new Error('no uptime'); };\nrequire('node:module').syncBuiltinESMExports();`, call('s1'), ['--need', '0'], withEnv(home, { KAIZEN_RAMQUEUE_USER_HOME: user }));
+  assert.match(reasonOf(r), /^Not now: the full suite of suite-se has the suite turn, /);
+  assert.equal(r.stderr, '');
+});
+
+// ---- Text is not work ----------------------------------------------------------------------------------------------
+
+// A call that is work is denied at once (no budget to wait, memory "low"), one that is only text passes with no word.
+const assertWork = (home, input, counted) => {
+  const r = run(input, ['--need', '100000'], withEnv(home, { KAIZEN_MEMCHECK_DEADLINE_MS: '0' }));
+  const name = `${input.tool_name}: ${JSON.stringify(input.tool_input.command)}`;
+  if (counted) assert.match(reasonOf(r), /this work needs 100000 GB/, name);
+  else assert.equal(r.stdout + r.stderr, '', name);
+};
+const assertCases = (t, counted, commands) => {
+  const home = freshHome(t);
+  for (const command of commands) assertWork(home, bash(command), counted);
+};
+const lines = (...all) => all.join('\n');
+
+test('text only: a heredoc of cat and of tee to a file', (t) => {
+  assertCases(t, false, [
+    lines("cat > note.md <<'EOF'", 'run npm test before the merge', 'EOF'),
+    lines('cat <<EOF >> note.md', 'npm test', 'EOF'),
+    lines('cat >notes/plan.md <<-"END"', '\tnode --test tools', '\tEND'),
+    lines("tee note.md <<'EOF'", 'jest', 'EOF'),
+    lines('tee -a "$OUT/note.md" <<\'EOF\' > /dev/null', 'playwright', 'EOF'),
+    lines("mkdir -p d && cat > d/note.md <<'EOF' && echo saved", "it's the npm run build", 'EOF', 'ls d'),
+    lines("cat > a.md <<'A'", 'npm test', 'A', "cat > b.md <<'B'", 'tsc', 'B'),
+  ]);
+  assertCases(t, true, [
+    // The output is not a file.
+    lines("cat <<'EOF'", 'npm test', 'EOF'),
+    lines("cat <<'EOF' >&2", 'npm test', 'EOF'),
+    lines("cat 2> err.log <<'EOF'", 'npm test', 'EOF'),
+    lines("cat <<'EOF' > /dev/stdout", 'npm test', 'EOF'),
+    lines("tee <<'EOF'", 'npm test', 'EOF'),
+    // Another program reads the body.
+    lines("python - > out.txt <<'EOF'", 'npm test', 'EOF'),
+    // The written file is named again.
+    lines("cat > t.sh <<'EOF'", 'npm test', 'EOF', 'bash t.sh'),
+    lines('cat > "t.sh" <<\'EOF\'', 'npm test', 'EOF', 'chmod +x t.sh && ./t.sh'),
+    lines("tee t.sh <<'EOF'", 'npm test', 'EOF', 'source ./t.sh'),
+    lines('f=run.sh', "cat > $f <<'EOF'", 'npm test', 'EOF', 'bash ${f}'),
+    // No end, and no sure shape.
+    lines("cat > note.md <<'EOF'", 'npm test'),
+    lines("if true; then cat > note.md <<'EOF'", 'npm test', 'EOF', 'fi'),
+    lines("cat > note.md <<E'O'F", 'npm test', 'EOF'),
+  ]);
+});
+
+test('text only: the quoted text of echo and printf', (t) => {
+  assertCases(t, false, [
+    'echo "run npm test first"',
+    "echo 'node --test' > note.txt",
+    'printf \'%s\\n\' "npm run build" >> notes.md',
+    'printf "jest done\\n" 2>&1',
+    'echo -e "a\\ntsc" >&2',
+    'X=1 echo "playwright"; ls',
+    'cd docs && echo "npm test" && git status',
+    'echo "cost $5 of ${name}: npm test" 2> /dev/null',
+    lines("# don't stop", 'echo "npm test"'),
+  ]);
+  assertCases(t, true, [
+    'echo npm test',
+    'echo "npm test" > t.sh && bash t.sh',
+    "printf -v cmd 'npm test'; $cmd",
+    'echo "npm test" >&3',
+    'git commit -m "npm test"',
+    // No sure shape: an open quote, the $'..' quoting, a here-string of PowerShell.
+    'echo "npm test',
+    "echo $'npm test'",
+    lines("echo @'", 'npm test', "'@"),
+  ]);
+  // A PowerShell call is read as before.
+  assertWork(freshHome(t), powershell('echo "npm test"'), true);
+});
+
+test('text only: the same sent to a shell, to node or into a pipe counts', (t) => {
+  assertCases(t, true, [
+    lines("bash <<'EOF'", 'npm test', 'EOF'),
+    'sh -c "echo; npm test"',
+    lines("node <<'EOF'", "require('child_process').execSync('node --test')", 'EOF'),
+    'node -e "require(\'child_process\').execSync(\'npm test\')"',
+    lines("cat <<'EOF' | bash", 'npm test', 'EOF'),
+    lines("cat > log.txt <<'EOF' | sh", 'npm test', 'EOF'),
+    lines("tee run.txt <<'EOF' |", 'npm test', 'EOF', 'bash'),
+    'echo "npm test" | bash',
+    'echo "npm test" |& sh',
+    "printf 'npm test\\n' > /dev/null | node",
+    'echo "npm test" \\\n| bash',
+    '{ echo "npm test"; } | bash',
+    '(echo "npm test") | bash',
+    'for i in 1; do echo "npm test"; done | sh',
+    'bash <(echo "npm test")',
+    'exec > >(bash); echo "npm test"',
+    'echo "npm test" > /dev/tcp/localhost/1',
+  ]);
+  // A pipe that the text does not go into.
+  assertCases(t, false, ['ls | wc -l; echo "npm test"', 'echo "npm test" || true']);
+});
+
+test('text only: a substitution inside counts', (t) => {
+  assertCases(t, true, [
+    'echo "$(npm test)"',
+    'echo "result: `npm test`"',
+    'echo "<(npm test)"',
+    'printf "%s" "$(date) npm test"',
+    'x=$(echo "npm test"); $x',
+    'echo "${x:-"npm test"}"',
+    lines('cat > note.md <<EOF', '$(npm test)', 'EOF'),
+    lines('cat > note.md <<EOF', 'run `npm test`', 'EOF'),
+    lines('cat > note.md <<EOF', '<(sort) then jest', 'EOF'),
+  ]);
+  // Single quotes and a quoted heredoc tag expand nothing.
+  assertCases(t, false, [
+    "echo '$(npm test) `jest` <(tsc)'",
+    lines("cat > note.md <<'EOF'", '$(npm test) and `jest`', 'EOF'),
+  ]);
+});
+
+test('text only: a test after the text counts', (t) => {
+  assertCases(t, true, [
+    'echo "notes" && npm test',
+    'npm test; echo "done"',
+    lines("cat > note.md <<'EOF'", 'text', 'EOF', 'npm test'),
+    lines("cat > note.md <<'EOF' && node --test x", 'text', 'EOF'),
+    'printf "a" > f; jest',
+    lines("# it's a note", 'npm test', "echo 'x'"),
+  ]);
+  // The processes are counted in the same text: the three of the body are not three.
+  const r = run(bash(lines("cat > note.md <<'EOF'", 'npm test & npm test & npm test', 'EOF', 'npm test')), ['--need', '100000'], withEnv(freshHome(t), { KAIZEN_MEMCHECK_DEADLINE_MS: '0' }));
+  assert.match(reasonOf(r), /this work needs 100000 GB/);
+  assert.doesNotMatch(reasonOf(r), /heavy processes at once/);
+});
+
+test('text only: a group, a second file and the edges of the reader', (t) => {
+  assertCases(t, true, [
+    // The pipe or the redirection belongs to the whole group.
+    '{ date; echo "npm test"; } | bash',
+    'for i in 1; do date; echo "npm test"; done | sh',
+    '(date; echo "npm test"; date) | bash',
+    'exec 3> t.log > run.fifo; echo "npm test"',
+    'coproc sh; echo "npm test" >&2',
+    // The end of a body: only the tag alone on its line, tabs only after <<-.
+    lines("cat > a.md <<'A'; cat > b.md <<'B'", 'x', 'A', 'y', 'B', 'npm test'),
+    lines("cat > n.md <<-'EOF'", 'npm test', '  EOF'),
+    lines('cat > n.md <<EOF', 'npm test', 'a \\', 'EOF', 'EOF'),
+    lines("cat > n.md <<'EOF'\r", 'text\r', 'EOF\r', 'npm test\r', 'EOF'),
+    lines("cat 3<<'EOF' > n.md", 'npm test', 'EOF'),
+    // The written file, named another way.
+    'echo "npm test" >| t.sh; bash t.sh',
+    'echo "npm test" &> t.sh; bash "t".sh',
+    'echo "npm test" > t.sh; bash T.SH',
+    'echo "npm test" <> t.txt',
+    // The written name, escaped or with a quote of its own.
+    lines("cat > my\\ t.sh <<'EOF'", 'npm test', 'EOF', 'bash my\\ t.sh'),
+    lines("cat > 'my t.sh' <<'EOF'", 'npm test', 'EOF', 'bash my\\ t.sh'),
+    'echo "npm test" > my\\ t.sh && bash my\\ t.sh',
+    lines("tee t\\(1\\).sh <<'EOF'", 'npm test', 'EOF', 'bash t\\(1\\).sh'),
+    'echo "npm test" > "it\'s.sh"; bash "it\'s.sh"',
+    // U+00A0 is part of a tag, so this is no sure shape.
+    lines('cat > a <<EOF\u00a0', 'x', 'EOF\u00a0', 'npm test', 'cat > b <<EOF', 'y', 'EOF'),
+    // A brace substitution runs a command in an unquoted body.
+    lines('cat > note.md <<EOF', '${ npm test; }', 'EOF'),
+    lines('cat > note.md <<EOF', '${| npm test; }', 'EOF'),
+    // A name too long to be searched for: the reader fails, so the whole command is searched.
+    `echo "a" > ${'a'.repeat(60000)}; npm test`,
+  ]);
+  assertCases(t, false, [
+    lines("cat > my\\ note.md <<'EOF'", 'npm test', 'EOF', 'ls'),
+    'echo "say \\"npm test\\" now"',
+    'echo a#b "npm test"',
+    'echo "npm test" > /dev/stderr',
+    'echo "npm test" > t.md; ls part.md t.md5',
+    lines("cat > a.md <<'A'; cat > b.md <<'B'", 'x', 'A', 'npm test', 'B'),
+    lines("cat > n.md <<'EOF'", '\tEOF', 'npm test', 'EOF'),
+    lines('cat > n.md <<\\EOF', '$(npm test)', 'EOF'),
+  ]);
+  // The time grows with the length, not with its square: thousands of shown lines answer like one.
+  const answeredIn = (count) => {
+    const command = lines(...Array(count).fill(`echo${' "a"'.repeat(30)}`), 'npm test');
+    const started = Date.now();
+    const r = run(bash(command), ['--need', '100000'], withEnv(freshHome(t), { KAIZEN_MEMCHECK_DEADLINE_MS: '0' }));
+    assert.match(reasonOf(r), /this work needs 100000 GB/, `${count} echo lines`);
+    return Date.now() - started;
+  };
+  const one = answeredIn(1);
+  const many = answeredIn(3300);
+  assert.ok(many < one + 5000, `${many} ms for 3,300 echo lines, ${one} ms for one`);
 });
