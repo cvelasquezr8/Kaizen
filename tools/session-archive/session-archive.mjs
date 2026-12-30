@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Archives one exported session zip into an Item: extracts it into a staging folder under os.tmpdir() (never inside the
-// item), redacts secrets in every text file, rescans, copies the clean tree to <item-dir>/archived-sessions/<date>-<slug>/
+// item), redacts secrets in every text file and every name, rescans, copies the clean tree to <item-dir>/archived-sessions/<date>-<slug>/
 // and appends one row to archived-sessions/INDEX.md. A file that is momentarily locked (EBUSY, EPERM, EACCES) is retried.
 // An export holds the session transcript twice; only <session id>.jsonl, the name transcript readers go by, is kept.
 // With --session there is no zip: the transcript and the folder beside it are copied from the running profile.
@@ -156,8 +156,9 @@ export function escapes(dir) {
   });
 }
 
-/** Text files under dir that still match a redaction rule. */
+/** Files under dir whose name or text still matches a redaction rule. */
 export const verifyClean = (dir) => walk(dir).filter((p) => {
+  if (path.relative(dir, p).split(path.sep).some((name) => redactCount(name).count)) return true;
   const text = readText(p);
   return text !== null && redactCount(text).count > 0;
 });
@@ -172,6 +173,24 @@ function redactFixed(text) {
     count += r.count;
   }
   return { text, count };
+}
+
+// A secret in the name of a file or folder is redacted as it is in the text that names it, so that both stay the same.
+// What a folder holds is renamed before the folder.
+function redactNames(dir) {
+  let count = 0;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const from = path.join(dir, e.name);
+    if (e.isDirectory()) count += redactNames(from);
+    const r = redactFixed(e.name);
+    if (!r.count) continue;
+    const to = path.join(dir, r.text);
+    if (fs.existsSync(to)) throw new ArchiveError(`two files or folders have the same name after redaction: ${r.text}`);
+    // A rename that took effect and still reported a lock is not run again.
+    retry(() => { if (!fs.existsSync(to)) fs.renameSync(from, to); });
+    count += r.count;
+  }
+  return count;
 }
 
 // Reads the zip central directory and refuses a symlink entry or a name that is absolute or climbs out (`..`).
@@ -301,6 +320,10 @@ async function archive(o) {
   const tmpReal = fs.realpathSync.native(os.tmpdir());
   const rel = path.relative(itemReal, tmpReal);
   if (rel === '' || !isOutside(rel)) throw new UsageError(`the temp folder ${tmpReal} is the item folder or inside it`);
+  // The source is only read, so the item may not lie in it.
+  if (o.session && !isOutside(path.relative(fs.realpathSync.native(path.join(configDir(), 'projects')), itemReal))) {
+    throw new UsageError(`the item folder ${itemReal} is inside the projects folder of the profile`);
+  }
   const createdArchived = !fs.existsSync(archived);
   retry(() => fs.mkdirSync(archived, { recursive: true }));
   const folder = path.join(archived, `${o.date}-${o.slug}`);
@@ -322,18 +345,26 @@ async function archive(o) {
     else extract(o.zip, staging);
     const bad = escapes(staging);
     if (bad.length) throw new ArchiveError(`extracted link or path outside the folder: ${path.relative(staging, bad[0])}`);
+    redactions += redactNames(staging);
     files = walk(staging);
     if (!files.length) throw new ArchiveError(`${o.zip} held no files`);
     for (const f of files) {
       const text = readText(f);
       if (text === null) { skipped.push(path.relative(staging, f)); continue; }
       const r = redactFixed(text);
-      if (r.count) { retry(() => fs.writeFileSync(f, r.text)); redactions += r.count; }
+      if (!r.count) continue;
+      // The copy of a read-only file is read-only too.
+      retry(() => {
+        fs.chmodSync(f, fs.statSync(f).mode | 0o200);
+        fs.writeFileSync(f, r.text);
+      });
+      redactions += r.count;
     }
     const left = verifyClean(staging);
     if (left.length) {
       keepStaging = true;
-      throw new ArchiveError(`secret-shaped text remains after redaction, staging folder kept: ${left.join(', ')}`);
+      // A name that is left holds the secret, so the printed path is redacted too.
+      throw new ArchiveError(`secret-shaped text remains after redaction, staging folder kept: ${left.map((p) => redactFixed(p).text).join(', ')}`);
     }
     stored = files.length;
     const main = mainTranscript(fs.readdirSync(staging, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.jsonl')).map((e) => e.name));
@@ -342,7 +373,14 @@ async function archive(o) {
       retry(() => fs.rmSync(copy, { force: true }));
       stored--;
     }
-    retry(() => fs.cpSync(staging, folder, { recursive: true, force: true }));
+    // The transcript is what counts as archived, so it gets its name last: a run killed while it copies leaves none.
+    const proof = `${o.id}.jsonl`;
+    retry(() => fs.cpSync(staging, folder, { recursive: true, force: true, filter: (from) => path.relative(staging, from) !== proof }));
+    if (fs.existsSync(path.join(staging, proof))) {
+      const part = path.join(folder, `${proof}.part`);
+      retry(() => fs.cpSync(path.join(staging, proof), part));
+      retry(() => { if (fs.existsSync(part)) fs.renameSync(part, path.join(folder, proof)); });
+    }
     publishIndexRow(archived, redact(`# Archived sessions - ${path.basename(path.resolve(o.item))}`),
       redact(`| ${o.date} | ${title} | ${id} | ${what} | ${outputs}; \`${o.date}-${o.slug}/\` |`));
   } catch (e) {

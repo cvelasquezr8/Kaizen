@@ -989,6 +989,74 @@ test('from session: the archive is due after a handoff of this session, and a fo
   ]) {
     assert.deepEqual(stopped(build).made(), [], label);
   }
+
+  // Each item is judged on its own handoff and on all the folders of its archive.
+  const beta = 'would-deny archive 002 - Beta handoff-written';
+  assert.deepEqual(stopped((w) => { shelved(w.dir, '2026-01-15-a', 'sess-1.jsonl'); return wrote(w.item('002 - Beta')); }).made(), [beta]);
+  assert.deepEqual(stopped((w) => [...wrote(w.dir), ...wrote(w.item('002 - Beta'), 3)]).made(), [ARCHIVE_LINE, beta]);
+  assert.deepEqual(stopped((w) => { shelved(w.dir, '2026-01-14-a', 'sess-2.jsonl'); shelved(w.dir, '2026-01-15-b', 'sess-1.jsonl'); return wrote(w.dir); }).made(), []);
+  // A link with the name of the transcript is no proof.
+  const canLink = (() => { try { fs.symlinkSync('x', path.join(scratch, 'probe-link'), 'file'); return true; } catch { return false; } })();
+  if (canLink) assert.deepEqual(stopped((w) => {
+    shelved(w.dir, '2026-01-15-a', 'sess-2.jsonl');
+    fs.writeFileSync(path.join(w.base, 'live.jsonl'), '{}\n');
+    fs.symlinkSync(path.join(w.base, 'live.jsonl'), path.join(w.dir, 'archived-sessions', '2026-01-15-a', 'sess-1.jsonl'), 'file');
+    return wrote(w.dir);
+  }).made(), [ARCHIVE_LINE]);
+
+  // A shell command counts for the handoff it changed, not for one it only read. The files are made now, so a call of ten
+  // minutes from now changed none of them.
+  const later = fromNow(10);
+  const shell = (at, command, tool = 'Bash') => call(at, tool, { command });
+  assert.deepEqual(stopped((w) => shell(2, `echo x > '${note(w.dir)}'`)).made(), [ARCHIVE_LINE]);
+  assert.deepEqual(stopped((w) => [over(1), ...shell(2, `echo x > '${handoff(w.dir)}'`)]).made(), []);
+  for (const [command, tool] of [['cat'], ['git add'], ['Get-Content', 'PowerShell']]) {
+    assert.deepEqual(stopped((w) => shell(later, `${command} '${note(w.dir)}'`, tool)).made(), [], command);
+    assert.deepEqual(stopped((w) => [over(later), ...shell(later, `${command} '${handoff(w.dir)}'`, tool)]).made(), [`would-deny handoff ${ALPHA} context ${later}`], `${command} after the crossing`);
+  }
+  // An edit tool counts by its call.
+  assert.deepEqual(stopped((w) => call(later, 'Write', { file_path: note(w.dir) })).made(), [ARCHIVE_LINE]);
+  // A file moved to its place keeps the time of its text, and counts by the time of the move.
+  const moment = fromNow(-1);
+  assert.deepEqual(stopped((w) => {
+    const from = path.join(w.base, 'draft.md');
+    const at = note(w.dir);
+    fs.renameSync(at, from);
+    fs.utimesSync(from, new Date('2025-01-01'), new Date('2025-01-01'));
+    fs.renameSync(from, at);
+    return shell(moment, `mv draft.md '${at}'`);
+  }).made(), [ARCHIVE_LINE]);
+
+  // The times as each case says them: the later of the two counts, with 2 seconds for two clocks that differ.
+  // times: part of a path -> [ctime, creation time] in ms.
+  const dated = (times, build) => {
+    const w = world(t);
+    const lines = build(w);
+    const preload = w.preload(`const stat = fs.statSync;
+fs.statSync = (file, ...rest) => {
+  const found = stat(file, ...rest);
+  for (const [part, [changed, created]] of Object.entries(${JSON.stringify(times)})) if (found && String(file).includes(part)) Object.assign(found, { ctimeMs: changed, birthtimeMs: created });
+  return found;
+};`);
+    silent(w.stop({ real: true, lines, preload }));
+    return w.made();
+  };
+  const at = Date.parse(when(2));
+  const crossing = Date.parse(when(1));
+  for (const [label, changed, created, counts] of [
+    ['2 seconds before', -2000, -2000, true],
+    ['more than 2 seconds before', -2001, -2001, false],
+    ['only the ctime is new', 0, -600_000, true],
+    ['only the creation time is new', -600_000, 0, true],
+  ]) {
+    assert.deepEqual(dated({ 'T2-to-T3.md': [at + changed, at + created] }, (w) => shell(2, `echo x > '${note(w.dir)}'`)), counts ? [ARCHIVE_LINE] : [], label);
+    assert.deepEqual(dated({ 'T1-to-T2.md': [crossing + changed, crossing + created] }, (w) => [over(1), ...shell(2, `echo x > '${handoff(w.dir)}'`)]), counts ? [] : [`would-deny handoff ${ALPHA} context ${when(1)}`], `${label}, after the crossing`);
+  }
+  // Two items with a handoff of one name: only the one of Alpha changed since the call.
+  assert.deepEqual(dated({ [path.join(ALPHA, 'handoffs')]: [at, at], [path.join('002 - Beta', 'handoffs')]: [at - 600_000, at - 600_000] }, (w) => {
+    note(w.item('002 - Beta'));
+    return shell(2, `echo x > '${note(w.dir)}'`);
+  }), [ARCHIVE_LINE]);
 });
 
 test('from session: in enforce mode the archive is one line with the command of the handoff, and one that cannot be read refuses nobody', (t) => {
@@ -1028,10 +1096,38 @@ test('from session: in enforce mode the archive is one line with the command of 
   unread('archived-sessions that is a file', (bad) => { fs.writeFileSync(path.join(bad.dir, 'archived-sessions'), ''); }, `${failed} in ${ALPHA}: `);
   unread('a transcript that cannot be looked at', (bad) => {
     shelved(bad.dir, '2026-01-15-held', 'sess-1.jsonl');
-    return bad.preload("const stat = fs.statSync;\nfs.statSync = (file, ...rest) => { if (String(file).includes('2026-01-15-held')) throw Object.assign(new Error('EACCES: held'), { code: 'EACCES' }); return stat(file, ...rest); };");
+    return bad.preload("const stat = fs.lstatSync;\nfs.lstatSync = (file, ...rest) => { if (String(file).includes('2026-01-15-held')) throw Object.assign(new Error('EACCES: held'), { code: 'EACCES' }); return stat(file, ...rest); };");
   }, `${failed} in ${ALPHA}: `);
   // The handoffs cannot be listed after the handoff was written.
   unread('handoffs that cannot be read', (bad) => bad.preload("const list = fs.readdirSync;\nfs.readdirSync = (folder, ...rest) => { if (String(folder).endsWith('handoffs')) throw Object.assign(new Error('EACCES: held'), { code: 'EACCES' }); return list(folder, ...rest); };"), `${failed}: `);
+  // The time of a handoff that a shell command names cannot be read.
+  const unseen = world(t);
+  unseen.guards({ mode: 'enforce' });
+  const held = unseen.preload("const stat = fs.statSync;\nfs.statSync = (file, ...rest) => { if (String(file).endsWith('T2-to-T3.md')) throw Object.assign(new Error('EACCES: held'), { code: 'EACCES' }); return stat(file, ...rest); };");
+  onlyLine(unseen.stop({ real: true, lines: call(2, 'Bash', { command: `echo x > '${note(unseen.dir)}'` }), preload: held }), `${failed}: `);
+  assert.deepEqual(unseen.decisions(), []);
+
+  // An older handoff with no archive and a new crossing are one line, which holds the command of the archive; both are
+  // logged. An item that is only asked for its archive keeps its line.
+  const two = world(t);
+  two.guards({ mode: 'enforce' });
+  const gamma = two.item('002 - Gamma');
+  const both = [...wrote(two.dir, 0), over(1), ...wrote(gamma, 2)];
+  const told = two.stop({ real: true, lines: both });
+  ran(told, 2);
+  const printed = stderrLines(told);
+  assert.equal(printed.length, 2, told.stderr);
+  assert.ok(printed[0].startsWith(`task-close-check: F61 in ${ALPHA}: `) && printed[0].includes(' --session sess-1 '), told.stderr);
+  assert.ok(printed[1].startsWith(`task-close-check: F62 in 002 - Gamma: ${unarchived}: `), told.stderr);
+  assert.deepEqual(two.made(), [`deny handoff ${ALPHA} context ${when(1)}`, `deny archive ${ALPHA} handoff-written`, 'deny archive 002 - Gamma handoff-written']);
+  silent(two.stop({ real: true, lines: both }));
+  // With the line of the handoff not printed, in log mode, the archive is told.
+  const alone = world(t);
+  alone.guards({ mode: 'enforce', rules: { handoff: 'log' } });
+  const archive = alone.stop({ real: true, lines: [...wrote(alone.dir, 0), over(1)] });
+  ran(archive, 2);
+  assert.equal(stderrLines(archive).length, 1, archive.stderr);
+  assert.ok(archive.stderr.startsWith(`task-close-check: F62 in ${ALPHA}: `), archive.stderr);
 });
 
 // The rule of the memory server, on the hook of this checkout: the transcript carries the calls of the server and the lists of

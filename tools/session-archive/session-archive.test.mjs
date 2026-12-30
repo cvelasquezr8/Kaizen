@@ -180,6 +180,46 @@ test('SA.g redacting twice counts 0', () => {
   assert.equal(second.text, first.text);
 });
 
+test('SA.g a token right after an escape of a JSON text or after a colour code is redacted, and the line stays JSON', () => {
+  const a = 'Ab1Cd2Ef3G';
+  const secrets = [ANT, 's' + 'k-' + a.repeat(3), GHP, 'github' + '_pat_' + a.repeat(4), 'AK' + 'IA' + 'ABCD1234EFGH5678', 'xo' + 'xb-' + a.repeat(2), 'AI' + 'za' + a.repeat(3) + 'abcde', ['ey' + 'J' + a, a, a].join('.'), MAIL];
+  // A text at its start, after escapes of JSON and after colour codes; the first seven end right after an escape or nothing.
+  const places = (s) => [s, `one\n${s}`, `one\t${s}`, `one\r\n${s}`, `one\f${s}`, `one\b${s}`, `\u001b${s}`, `\u001b[31m${s}\u001b[0m`, `\u001b[1;38;5;208m${s}`];
+  for (const secret of secrets) {
+    const texts = places(secret);
+    // One line that holds them as they are, in a JSON text inside it and in one inside that.
+    const line = JSON.stringify({ texts, inner: JSON.stringify({ texts }), deeper: JSON.stringify({ t: JSON.stringify({ texts }) }) });
+    const first = redactCount(line);
+    assert.equal(first.count, texts.length * 3, secret.slice(0, 4));
+    const got = JSON.parse(first.text);
+    const inner = JSON.parse(got.inner).texts;
+    const deeper = JSON.parse(JSON.parse(got.deeper).t).texts;
+    for (const found of [got.texts, inner, deeper]) {
+      assert.equal(found.length, texts.length);
+      found.forEach((text, i) => {
+        assert.ok(!text.includes(secret), JSON.stringify([i, text]));
+        // What stands before it stays: the escape is not masked with it.
+        if (i < 7) assert.ok(text.startsWith(texts[i].slice(0, -secret.length)), JSON.stringify([i, text]));
+      });
+    }
+    assert.equal(redactCount(first.text).count, 0);
+    // The text as a tool result holds it, with no JSON around.
+    for (const text of texts) {
+      const raw = redactCount(text);
+      assert.equal(raw.count, 1, JSON.stringify(text.slice(0, 16)));
+      assert.ok(!raw.text.includes(secret));
+    }
+  }
+  const long = 'a-long-name-with-more-than-20-chars';
+  const base64 = Buffer.from('ordinary text, long enough for every shape of the rules '.repeat(4)).toString('base64');
+  for (const text of [`task-${long}`, `disk-${long}`, `risk-${long}`, `C:\\tasks\\task-${long}`, `C:\\new\\risk-${long}`, `/home/x/desk-${long}`, base64]) {
+    for (const made of [...places(text), JSON.stringify(places(text))]) assert.deepEqual(redactCount(made), { text: made, count: 0 });
+  }
+  // A domain with no name before it, at the start of a line, is no address.
+  const domain = JSON.stringify(`one\n${'@' + 'gmail' + '.com'}`);
+  assert.deepEqual(redactCount(domain), { text: domain, count: 0 });
+});
+
 test('SA.h an existing LF INDEX keeps LF', needZip, (t) => {
   const dir = scratch(t);
   const item = makeItem(dir);
@@ -389,7 +429,8 @@ test('SA.q redaction runs to a fixed point: a match created by a replacement is 
 // times (default: every call), when ('after': throw once the real call took effect), nonEmpty (only when the folder
 // holds entries), endsWith (the path must end with it), retake (after the real call, create the folder again with a marker
 // file in it, as another run taking a lock would; a string is a regex removed from the path first), action ('noop' skips the real call, 'remove' deletes the path first, 'partial' writes half of the data and throws, 'spawn' first runs
-// a second CLI run with LOCK_SPAWN_ARGS and records its result in LOCK_SPAWN_OUT).
+// a second CLI run with LOCK_SPAWN_ARGS and records its result in LOCK_SPAWN_OUT, 'exit' ends the process with 9 as a kill
+// would, with when 'after' once the real call took effect), skip (that many matching calls go through first).
 const LOCK_PRELOAD = `
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -410,10 +451,12 @@ for (const name of new Set(plan.flatMap((r) => r.fn.split('|')))) {
       if (!r.fn.split('|').includes(name) || !target.includes(r.match) || left[i] <= 0) continue;
       if (r.endsWith && !target.endsWith(r.endsWith)) continue;
       if (r.nonEmpty && !(fs.existsSync(target) && realList(target).length)) continue;
+      if (r.skip > 0) { r.skip--; continue; }
       left[i]--;
       if (process.env.LOCK_LOG) realAppend(process.env.LOCK_LOG, i + '\\n');
       const err = Object.assign(new Error(r.code + ' injected'), { code: r.code });
       if (r.action === 'noop') return undefined;
+      if (r.action === 'exit') { if (r.when === 'after') real(...args); process.exit(9); }
       if (r.action === 'spawn') {
         const b = spawnSync(process.execPath, [process.env.LOCK_SCRIPT, ...JSON.parse(process.env.LOCK_SPAWN_ARGS)], { encoding: 'utf8' });
         realWrite(process.env.LOCK_SPAWN_OUT, JSON.stringify({ status: b.status, stdout: b.stdout, stderr: b.stderr }));
@@ -1376,6 +1419,44 @@ test('from session: a secret in the transcript, in a subagent file, in the title
   for (const secret of [ANT, GHP, MAIL]) assert.deepEqual(holds(w.item, secret), [], secret);
   assert.ok(fs.readFileSync(indexOf(w.item), 'utf8').includes(`| T1 [REDACTED-EMAIL] | ${SID} | used ${'s' + 'k-ant-[REDACTED]'} |`));
   assert.deepEqual(treeOf(w.config), source, 'the source changed');
+
+  // A read-only file, whose copy is read-only too, is redacted like any other.
+  const locked = sessionWorld(t);
+  const kept = path.join(projectFiles(locked.config, { [MAIN]: turn('x'), [RESULT]: `token ${GHP}\n` }), RESULT);
+  fs.chmodSync(kept, 0o444);
+  const read = locked.call();
+  assert.equal(read.status, 0, read.stderr);
+  assert.deepEqual(holds(locked.item, GHP), []);
+
+  // A secret in the name of a file or folder is redacted as in the text that names it, so the path still leads to the file.
+  const named = sessionWorld(t);
+  const renamed = 'gh' + 'p_[REDACTED].txt';
+  const session = projectFiles(named.config, {
+    [MAIN]: turn(`saved to C:\\p\\${SID}\\tool-results\\${GHP}.txt`),
+    [path.join(SID, 'tool-results', `${GHP}.txt`)]: 'ok\n',
+    [path.join(SID, 'tool-results', MAIL, 'a.txt')]: 'ok\n',
+  });
+  // A folder that holds no file is renamed as well.
+  fs.mkdirSync(path.join(session, SID, `empty ${MAIL}`));
+  const before = treeOf(named.config);
+  const r2 = named.call();
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.match(r2.stdout, /: 3 files, 4 redactions, /);
+  const names = fs.readdirSync(named.folder, { recursive: true }).join('\n');
+  for (const secret of [GHP, MAIL]) assert.ok(!names.includes(secret) && !r2.stdout.includes(secret), names);
+  assert.ok(fs.existsSync(path.join(named.folder, SID, 'tool-results', renamed)), names);
+  assert.ok(fs.readFileSync(path.join(named.folder, MAIN), 'utf8').includes(`tool-results\\\\${renamed}`));
+  assert.deepEqual(treeOf(named.config), before, 'the source changed');
+  // The zip of an export gets it too.
+  if (writeZip) {
+    const item = freshItem(named.dir, 'zipped');
+    const zip = makeZip(named.dir, { [`notes/${GHP}.txt`]: 'ok\n', [`${MAIL}/a.txt`]: 'ok\n' });
+    const zipped = named.L.call([], base(zip, item));
+    assert.equal(zipped.status, 0, zipped.stderr);
+    assert.match(zipped.stdout, /: 2 files, 2 redactions, /);
+    const found = fs.readdirSync(path.join(item, DATED), { recursive: true }).sort();
+    assert.deepEqual(found, ['[REDACTED-EMAIL]', path.join('[REDACTED-EMAIL]', 'a.txt'), 'notes', path.join('notes', renamed)]);
+  }
 });
 
 test('from session: no transcript, two transcripts and no projects folder exit 2 with the count in the line, and the item is unchanged', (t) => {
@@ -1383,6 +1464,7 @@ test('from session: no transcript, two transcripts and no projects folder exit 2
     ['no transcript', 0, (config) => projectFiles(config, { 'another-session.jsonl': turn('x'), [path.join('nested', MAIN)]: turn('x') })],
     ['two transcripts', 2, (config) => { projectFiles(config, { [MAIN]: turn('x') }); projectFiles(config, { [MAIN]: turn('y') }, 'C--work-other'); }],
     ['no projects folder', 0, () => {}],
+    ['a folder of that name', 0, (config) => projectFiles(config, { [path.join(MAIN, 'inside')]: turn('x') })],
   ]) {
     const w = sessionWorld(t);
     build(w.config);
@@ -1414,6 +1496,50 @@ test('from session: --id, two positionals, an id with a slash or dots and a repe
     assert.equal(r.stderr.trimEnd(), `session-archive: ${message}${usage}`);
     nothingWritten(w, before, message);
   }
+
+  // The source is only read: an item inside the projects of the profile is refused before anything is made, by its real path.
+  for (const [label, at, linked] of [
+    ['the session folder', [PROJECT, SID]],
+    ['a folder inside it', [PROJECT, SID, 'nested']],
+    ['a project folder', [PROJECT]],
+    ['projects itself', []],
+    ['a link into the session folder', [PROJECT, SID], true],
+  ]) {
+    const inside = sessionWorld(t);
+    projectFiles(inside.config, { [MAIN]: turn('x'), [RESULT]: 'ok\n' });
+    let item = path.join(inside.config, 'projects', ...at);
+    fs.mkdirSync(item, { recursive: true });
+    if (linked) {
+      fs.symlinkSync(item, path.join(inside.dir, 'linked-item'), 'junction');
+      item = path.join(inside.dir, 'linked-item');
+    }
+    const source = snapshot(inside.config);
+    const r = inside.call(sessionArgs(item));
+    refusedWith(r, 2, label);
+    assert.ok(r.stderr.includes('is inside the projects folder of the profile'), `${label}: ${r.stderr}`);
+    assert.deepEqual(snapshot(inside.config), source, label);
+  }
+
+  // The guards of a zip hold for this source too: an item that is no folder, a temp folder inside it, a dated folder that is there.
+  const notAFolder = path.join(w.dir, 'file.txt');
+  fs.writeFileSync(notAFolder, 'x');
+  const noFolder = w.call(sessionArgs(notAFolder));
+  refusedWith(noFolder, 2, 'no folder');
+  assert.ok(noFolder.stderr.includes(`${notAFolder} is not a folder`), noFolder.stderr);
+  const temp = path.join(w.item, 'work');
+  fs.mkdirSync(temp);
+  const held = snapshot(w.item);
+  const inner = w.L.call([], sessionArgs(w.item), { CLAUDE_CONFIG_DIR: w.config, HOME: w.dir, USERPROFILE: w.dir, TEMP: temp, TMP: temp, TMPDIR: temp });
+  refusedWith(inner, 2, 'temp inside the item');
+  assert.ok(inner.stderr.includes('is the item folder or inside it'), inner.stderr);
+  assert.deepEqual(snapshot(w.item), held);
+  fs.mkdirSync(w.folder);
+  fs.writeFileSync(path.join(w.folder, 'keep.txt'), 'old\n');
+  const taken = snapshot(w.item);
+  const again = w.call();
+  refusedWith(again, 2, 'a dated folder that is there');
+  assert.ok(again.stderr.includes(`${w.folder} already exists`), again.stderr);
+  assert.deepEqual(snapshot(w.item), taken);
 });
 
 test('from session: a secret the second scan still finds exits 1, keeps and names the staging folder and leaves nothing in the item', (t) => {
@@ -1428,6 +1554,31 @@ test('from session: a secret the second scan still finds exits 1, keeps and name
   assert.deepEqual(snapshot(w.item), before);
   assert.equal(fs.readFileSync(indexOf(w.item), 'utf8'), SEED_INDEX);
   assert.deepEqual(holds(w.item, ANT), []);
+
+  // The second scan reads names too, and the line it prints does not hold the secret of one.
+  const planted = path.join(w.dir, 'planted');
+  fs.mkdirSync(path.join(planted, MAIL), { recursive: true });
+  fs.writeFileSync(path.join(planted, MAIL, 'a.txt'), 'ok\n');
+  assert.deepEqual(verifyClean(planted), [path.join(planted, MAIL, 'a.txt')]);
+  const named = sessionWorld(t);
+  projectFiles(named.config, { [MAIN]: turn('x'), [path.join(SID, `a ${GHP}`, 'a.txt')]: 'ok\n' });
+  const unmoved = snapshot(named.item);
+  const kept = named.call(sessionArgs(named.item), [{ fn: 'renameSync', match: named.L.staged, action: 'noop' }]);
+  refusedWith(kept, 1, 'a name the second scan finds');
+  assert.ok(kept.stderr.includes('staging folder kept: '), kept.stderr);
+  assert.ok(!kept.stderr.includes(GHP), kept.stderr);
+  assert.equal(named.L.stagingLeft().length, 1);
+  assert.deepEqual(snapshot(named.item), unmoved);
+  assert.equal(fs.readFileSync(indexOf(named.item), 'utf8'), SEED_INDEX);
+
+  // Two names that become one are not put into one file.
+  const same = sessionWorld(t);
+  projectFiles(same.config, { [MAIN]: turn('x'), [path.join(SID, `a ${GHP}`)]: '1', [path.join(SID, `a ${GHP}9`)]: '2' });
+  const was = snapshot(same.item);
+  const both = same.call();
+  refusedWith(both, 1, 'two names');
+  assert.ok(both.stderr.includes('have the same name after redaction') && !both.stderr.includes(GHP), both.stderr);
+  nothingWritten(same, was, 'two names');
 });
 
 test('from session: a link in the session exits 1 and writes nothing; a linked project folder is not followed', (t) => {
@@ -1440,16 +1591,18 @@ test('from session: a link in the session exits 1 and writes nothing; a linked p
   for (const [label, link] of [
     ['a link inside the session folder', path.join(SID, 'tool-results', 'linked')],
     ['the session folder is a link', SID],
+    ['the transcript is a link', MAIN],
   ]) {
     const w = sessionWorld(t);
     const target = outside(w);
-    const folder = projectFiles(w.config, { [MAIN]: turn('x') });
+    const folder = projectFiles(w.config, link === MAIN ? {} : { [MAIN]: turn('x') });
     fs.mkdirSync(path.dirname(path.join(folder, link)), { recursive: true });
     fs.symlinkSync(target, path.join(folder, link), 'junction');
     const before = snapshot(w.item);
     const r = w.call();
     refusedWith(r, 1, label);
-    assert.ok(r.stderr.includes(`extracted link or path outside the folder: ${link}`), `${label}: ${r.stderr}`);
+    // Windows copies a junction as a symbolic link, which needs a right of its own: with none the copy itself is refused.
+    assert.ok(r.stderr.includes(`extracted link or path outside the folder: ${link}`) || (process.platform === 'win32' && /EPERM.*symlink/.test(r.stderr)), `${label}: ${r.stderr}`);
     nothingWritten(w, before, label);
     assert.deepEqual(fs.readdirSync(target), ['private.txt'], `${label}: the target of the link changed`);
   }
@@ -1492,6 +1645,57 @@ test('from session: a copy into staging that fails and a projects folder that ca
   const r = w.call();
   refusedWith(r, 1, 'projects is a file');
   nothingWritten(w, before, 'projects is a file');
+
+  // The later steps: each one that fails is exit 1 too, and nothing stays.
+  const source = { [MAIN]: turn(`key ${ANT}`), [path.join(SID, 'tool-results', `${GHP}.txt`)]: 'ok\n' };
+  const later = sessionWorld(t);
+  projectFiles(later.config, source);
+  const held = snapshot(later.item);
+  const { staged } = later.L;
+  for (const [label, rule] of [
+    ['the listing of the names', { fn: 'readdirSync', match: staged, endsWith: 'tool-results', code: 'ENOSPC', skip: 1 }],
+    ['the rename of a name', { fn: 'renameSync', match: staged, code: 'ENOSPC' }],
+    ['the look at the mode of a file', { fn: 'statSync', match: staged, endsWith: MAIN, code: 'ENOSPC' }],
+    ['the change of the mode', { fn: 'chmodSync', match: staged, code: 'ENOSPC' }],
+    ['the copy of the transcript into the item', { fn: 'cpSync', match: staged, endsWith: MAIN, code: 'ENOSPC' }],
+    ['the rename of the transcript to its name', { fn: 'renameSync', match: DATED, endsWith: `${MAIN}.part`, code: 'ENOSPC' }],
+  ]) {
+    const failed = later.call(sessionArgs(later.item), [rule]);
+    refusedWith(failed, 1, label);
+    assert.ok(later.L.fired().length, `${label}: nothing was made to fail`);
+    assert.ok(failed.stderr.includes('ENOSPC'), `${label}: ${failed.stderr}`);
+    nothingWritten(later, held, label);
+  }
+  const unresolved = preloaded(later.dir, [
+    'const native = fs.realpathSync.native;',
+    "fs.realpathSync.native = (p, ...rest) => { if (String(p).endsWith('projects')) throw Object.assign(new Error('EACCES: held'), { code: 'EACCES' }); return native(p, ...rest); };",
+  ], sessionArgs(later.item), { CLAUDE_CONFIG_DIR: later.config, HOME: later.dir, USERPROFILE: later.dir, TEMP: later.L.tmp, TMP: later.L.tmp, TMPDIR: later.L.tmp });
+  refusedWith(unresolved, 1, 'the real path of projects');
+  nothingWritten(later, held, 'the real path of projects');
+
+  // A file held for a moment, or a step that took effect and still said so, is tried again and the run ends well.
+  const moment = later.call(sessionArgs(later.item), [
+    { fn: 'cpSync', match: path.join('projects', PROJECT), endsWith: MAIN, code: 'EBUSY', times: 1 },
+    { fn: 'cpSync', match: path.join('projects', PROJECT), endsWith: SID, code: 'EBUSY', times: 1, when: 'after' },
+    { fn: 'renameSync', match: staged, code: 'EBUSY', times: 1, when: 'after' },
+    { fn: 'cpSync', match: staged, endsWith: MAIN, code: 'EBUSY', times: 1, when: 'after' },
+    { fn: 'renameSync', match: DATED, endsWith: `${MAIN}.part`, code: 'EBUSY', times: 1, when: 'after' },
+  ]);
+  assert.equal(moment.status, 0, moment.stderr);
+  assert.deepEqual(later.L.fired().sort((a, b) => a - b), [0, 1, 2, 3, 4]);
+  assert.deepEqual(filesUnder(later.folder).sort(), [MAIN, path.join(SID, 'tool-results', 'gh' + 'p_[REDACTED].txt')].sort());
+
+  // A run killed while it copies into the item leaves no file with the name of the transcript, which would count as archived.
+  for (const [label, rule] of [
+    ['once the rest is copied', (k) => ({ fn: 'cpSync', match: k.L.staged, action: 'exit', when: 'after' })],
+    ['before the transcript has its name', () => ({ fn: 'renameSync', match: DATED, endsWith: `${MAIN}.part`, action: 'exit' })],
+  ]) {
+    const killed = sessionWorld(t);
+    projectFiles(killed.config, { [MAIN]: turn('x'), [RESULT]: 'ok\n' });
+    assert.equal(killed.call(sessionArgs(killed.item), [rule(killed)]).status, 9, label);
+    assert.ok(fs.existsSync(path.join(killed.folder, RESULT)), label);
+    assert.ok(!fs.existsSync(path.join(killed.folder, MAIN)), label);
+  }
 });
 
 test('from session: a session with no folder of its own and a last line that is cut are archived as they are', (t) => {
@@ -1504,4 +1708,11 @@ test('from session: a session with no folder of its own and a last line that is 
   assert.deepEqual(fs.readdirSync(w.folder), [MAIN]);
   assert.equal(fs.readFileSync(path.join(w.folder, MAIN), 'utf8'), body);
   assert.equal(fs.readFileSync(indexOf(w.item), 'utf8'), `${SEED_INDEX}${SESSION_ROW}\r\n`);
+
+  // With no CLAUDE_CONFIG_DIR the profile is .claude of the home.
+  const home = sessionWorld(t);
+  projectFiles(path.join(home.dir, '.claude'), { [MAIN]: body });
+  const found = home.L.call([], sessionArgs(home.item), { CLAUDE_CONFIG_DIR: '', HOME: home.dir, USERPROFILE: home.dir });
+  assert.equal(found.status, 0, found.stderr);
+  assert.equal(fs.readFileSync(path.join(home.folder, MAIN), 'utf8'), body);
 });

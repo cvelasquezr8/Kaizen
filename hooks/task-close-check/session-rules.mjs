@@ -23,7 +23,12 @@
 // later. The moment of a window is the first Stop that read it at its line, kept until a reading is under it or the window
 // it was read in has reset or, where no reset time was read, has lasted its whole length.
 // The rule archive is due when this session wrote a file of <item>/handoffs/ that is still there, at any time; its proof is a
-// folder of <item>/archived-sessions/ that holds <session id>.jsonl.
+// folder of <item>/archived-sessions/ that holds <session id>.jsonl. In one Stop, an item whose line of handoff is printed
+// gets none of archive, as that line holds its command.
+// Both rules count an edit tool by its call. A shell command counts for a handoff it names when the file changed (the later
+// of its ctime and creation time) at the crossing (handoff) or the call (archive) or later, with 2 seconds to its side.
+// Still wrong: a file that another session changes afterwards counts, and on Windows Copy-Item over a file that is there
+// keeps both times, so such a write does not.
 // The rule memory-fallback is due when the memory server did not answer the last save of this session, or is in its last list of
 // failed servers with no answer after it, or when the session listed its deferred tools, made no call of it and the profile has
 // no such server; its proof is a save of tools/memory-fallback that worked after that. With none of this, a last save that
@@ -116,8 +121,17 @@ function entriesOf(folder) {
   }
 }
 
+// When a file was last changed or put in its place: the later of the two times. The time of its content does not tell, as
+// a move and cp -p keep it.
+function changedAt(file) {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  return stat ? Math.max(stat.ctimeMs, stat.birthtimeMs) : 0;
+}
+
 // Whether a file directly in <item>/handoffs/ was written by a call of this session, with since at that time or later: the
-// reply that crosses the limit was already over it.
+// reply that crosses the limit was already over it. A shell command that names the file may only read it, or write the one
+// of that name in another item, so it counts when the file changed since then, or with no since after the call, with 2
+// seconds for two clocks that differ.
 function handedOff(item, since, writes = new Map()) {
   const entries = entriesOf(path.join(item, 'handoffs'));
   const later = [...writes.values()].filter(({ at }) => since === undefined || at >= since);
@@ -126,7 +140,9 @@ function handedOff(item, since, writes = new Map()) {
     const named = slashed(`handoffs/${entry.name}`);
     // The path of an edit is compared from the name of the item on, as its folder may have moved since.
     const file = slashed(`/${path.basename(item)}/${named}`);
-    return later.some((write) => (write.file ? write.file.endsWith(file) : namesWhole(write.text, named)));
+    return later.some((write) => (write.file
+      ? write.file.endsWith(file)
+      : namesWhole(write.text, named) && changedAt(path.join(item, 'handoffs', entry.name)) >= (since ?? write.at) - 2000));
   });
 }
 
@@ -138,7 +154,7 @@ const word = (value) => (shellWord(value) === value && /[^\w./:-]/.test(value) ?
 function archivedIn(item, session) {
   const archived = path.join(item, 'archived-sessions');
   return entriesOf(archived).some((entry) => entry.isDirectory()
-    && fs.statSync(path.join(archived, entry.name, `${session}.jsonl`), { throwIfNoEntry: false })?.isFile());
+    && fs.lstatSync(path.join(archived, entry.name, `${session}.jsonl`), { throwIfNoEntry: false })?.isFile());
 }
 
 // A tool of Kaizen as a command names it.
@@ -475,7 +491,9 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
   const unwritten = [];
   let why;
   for (const { rule, item, cause, reason, refusal } of fresh) {
-    if (refusal) refusals.push(refusal);
+    // The line of the handoff of an item holds the command of its archive, so one line says both.
+    const inHandoffLine = rule.name === 'archive' && fresh.some((other) => other.rule.name === 'handoff' && other.item === item && other.refusal);
+    if (refusal && !inHandoffLine) refusals.push(refusal);
     try {
       logDecision({ guard: ENTRY, rule: rule.name, verdict: refusal ? 'deny' : 'would-deny', reason, session, item, serves: rule.serves, cause });
     } catch (err) {

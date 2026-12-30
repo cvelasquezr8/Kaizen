@@ -1,17 +1,22 @@
 // Masks likely secrets in text: API keys, tokens, private keys, gmail addresses and two query keys.
-// The generic rules are copied verbatim from the owner's private redaction script, so coverage equals it;
-// the last two rules are the Kaizen additions.
+// The generic rules come from the owner's private redaction script, no longer word for word: here a token is also found
+// right after an escape of a JSON text or after a colour code. The last two rules are the Kaizen additions.
 // The repo scope scan forbids secret-shaped literals under tools/, so those prefixes are written with escapes or split strings.
 const R = "[REDACTED]";
+// Where a token may start: at a word boundary, or where a letter or digit that is no part of it is written against it: an
+// escape of a JSON text, at any depth of nesting (the letter of \n or \t, the digits of \u001b), or the end of a colour
+// code, raw or as the JSON text holds it.
+const START = /(?:\b|(?<=\\[bfnrt]|\\u[\da-fA-F]{4}|(?:\x1b|\\u001[bB])\[[\d;:]*m))/.source;
+const token = (shape) => new RegExp(START + shape.source, "g");
 const rules = [
   [/s\x6b-ant-[A-Za-z0-9_-]{20,}/g, () => "s" + "k-ant-" + R],
-  [/\bs\x6b-(?:proj-)?[A-Za-z0-9_-]{20,}/g, () => "s" + "k-" + R],
-  [/\bgh\x70_[A-Za-z0-9]{30,}/g, () => "gh" + "p_" + R],
-  [/\bgithub_pat_[A-Za-z0-9_]{30,}/g, () => `github_pat_${R}`],
-  [/\bAK\x49A[0-9A-Z]{16}\b/g, () => "AK" + "IA" + R],
-  [/\bxox[bpa]-[A-Za-z0-9-]{10,}/g, () => `xox-${R}`],
-  [/\bAIza[0-9A-Za-z_-]{35}/g, () => `AIza${R}`],
-  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, () => `JWT${R}`],
+  [token(/s\x6b-(?:proj-)?[A-Za-z0-9_-]{20,}/), () => "s" + "k-" + R],
+  [token(/gh\x70_[A-Za-z0-9]{30,}/), () => "gh" + "p_" + R],
+  [token(/github_pat_[A-Za-z0-9_]{30,}/), () => `github_pat_${R}`],
+  [token(/AK\x49A[0-9A-Z]{16}\b/), () => "AK" + "IA" + R],
+  [token(/xox[bpa]-[A-Za-z0-9-]{10,}/), () => `xox-${R}`],
+  [token(/AIza[0-9A-Za-z_-]{35}/), () => `AIza${R}`],
+  [token(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/), () => `JWT${R}`],
   [/-----BEG\x49N [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, () => `PRIVATE_KEY${R}`],
   // Azure AD client secrets contain `~` and `.`; covers =, %3D, JSON and JSON-escaped (\"k\":\"v\") forms, also clientSecret
   [/(client[_-]?secret(?:%3D|\\?["']?\s*[:=]\s*\\?["']?))((?=[A-Za-z0-9._-]*~)[A-Za-z0-9~._-]{10,})/gi, (m, k) => `${k}${R}`],
@@ -30,7 +35,10 @@ const rules = [
       }
       return m.slice(0, m.length - v.length) + R;
     }],
-  [/[\w.+-]+@(?:gmail|googlemail)\.com/gi, () => "[REDACTED-EMAIL]"],
+  // The letter of a JSON escape in front of the address stays, or the line would no longer be valid JSON. With no name
+  // after it there is no address.
+  [/((?<=\\)(?:[bfnrt]|u[\da-fA-F]{4}))?([\w.+-]*)@(?:gmail|googlemail)\.com/gi,
+    (m, escape = "", name) => (name ? `${escape}[REDACTED-EMAIL]` : m)],
   [/((?:agent_id|access_code)=)([^\s&"'\\]+)/g, (m, k, v) => (v === R ? m : `${k}${R}`)],
 ];
 // values that are placeholders, env references, code or paths, not literal credentials
