@@ -7,13 +7,23 @@ node tools/skill-eval/skill-eval.mjs run <skill> --out <new folder> --cap <usd> 
 node tools/skill-eval/skill-eval.mjs calibrate <skill> --out <new folder> --cap <usd> [--runs 2] [--model <id>] [--jobs 4] [--case <name>]
 node tools/skill-eval/skill-eval.mjs named <skill> --out <new folder> --cap <usd> [--runs 5] [--model <id>] [--jobs 4] [--case <name>]
 node tools/skill-eval/skill-eval.mjs verdict <scored-result.json>...
+node tools/skill-eval/skill-eval.mjs decide <skill> --answer no --quote "<owner words>"
+node tools/skill-eval/skill-eval.mjs decide <skill> --answer run --result <scored-result.json>
+node tools/skill-eval/skill-eval.mjs cost <skill> [--result <scored-result.json>...]
 ```
 - `check`: every scored grader of every case against the hand-written answers: each `good*` must pass, each `bad*` must fail. With a hidden test, the untouched fixture must show the symptom and fail it, each `bad*` fix must hide the symptom and still fail it, each `good*` fix must pass it. Free. `run` does it first and refuses on a problem.
 - `run`: builds a temporary plugin (the skill and its cases), runs it, keeps `aggregate-result.json`, `scored-result.json`, `report.html`, `traces/` and `workspaces/` (the files each run left) in `--out`, removes the temporary folders, prints the verdict. Always `--no-publish`. `--cap` is required, at most 15 USD; runs already started finish, so spend can pass it by up to `--jobs` runs. The cap is per call: subtract what earlier calls spent.
 - `calibrate`: the no-skill arm alone, to learn whether the cases are too easy before paying for both arms.
 - `named`: the skill arm alone, with the line "Use the <skill> skill." after each prompt. Only for a `rerun-named` verdict.
 - `verdict`: adds up several result files of the same, unchanged cases, named runs included. Give each `scored-result.json` once: it refuses a result given twice, and a case with a hidden test whose runs hold no hidden score. It warns when the cases do not have the same number of runs.
+- `run`, `calibrate` and `named` also write `kaizen: { skill, sha256 }` into `scored-result.json`: the skill and the hash of the `SKILL.md` text they ran, with CRLF read as LF.
+- `decide`: records the answer to "do we evaluate this text" (below). `cost`: estimates one comparison (below). Both free.
 - Exit: `0` done, whatever the verdict; `1` a case fails its check; `3` refused or failed.
+
+## Decisions and cost
+After a commit that changed `skills/<name>/SKILL.md` of a skill with cases, the close hook (rule `skill-eval`) asks for a decision about that exact text, naming the tool of the checkout that holds the commit when it has one. `decide` adds one line to `<user home>/.claude/kaizen/state/skill-eval.jsonl`, outside every repository: `{ schema, at, skill, sha256, answer: "no", quote }`, or `{ schema, at, skill, sha256, answer: "run", verdict, costUsd, usdPerRun, runs }` from the result. The hash is that of the text in the checkout of the tool that runs. Refused with exit 3 and nothing written: a name with no skill or no cases, another answer, `no` with no words, `run` with no result, `--quote` with `--result`, and a result with no `kaizen` key, of another skill or of another text.
+
+`cost <skill>`: the cost of one run times the 30 runs of a comparison, from the given results, or else the last `run` line of the skill: `cost <skill>: about <x.xx> USD (30 runs, <y.yyy> USD a run, from <date>)`, else `cost <skill>: unknown`, also when no run was paid for. A state file that is not there holds nothing; a line that cannot be read is an error that names it.
 
 ## Cases
 `evals/skills/<skill>/<case>/`: `prompt.md` (vendor frontmatter, then the request), `fixture/` (copied into the empty workspace), `graders/*.md`, `answers/good*.json` and `bad*.json` (a list of `{ "text" }` and `{ "tool", "input" }` steps, for the graders), `answers/good*/` and `bad*/` (changed files, laid over the fixture), `hidden/check.mjs`. Answers and hidden test are never copied into a run. Synthetic content only.

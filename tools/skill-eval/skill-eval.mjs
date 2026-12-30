@@ -8,12 +8,18 @@
 //   node skill-eval.mjs calibrate <skill> --out <new folder> --cap <usd> [--runs 2] [--model <id>] [--jobs 4] [--case <name>]
 //   node skill-eval.mjs named <skill> --out <new folder> --cap <usd> [--runs 5] [--model <id>] [--jobs 4] [--case <name>]
 //   node skill-eval.mjs verdict <scored-result.json>...
+//   node skill-eval.mjs decide <skill> --answer no --quote "<owner words>" | --answer run --result <scored-result.json>
+//   node skill-eval.mjs cost <skill> [--result <scored-result.json>...]
+// decide records the answer for the text the skill has now in <user home>/.claude/kaizen/state/skill-eval.jsonl, one line each;
+// the close hook asks for one after a commit that changed that text. cost estimates one comparison from results already paid for.
 // Exit: 0 done (whatever the verdict), 1 a case fails its check, 3 refused or failed.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { shellWord } from '../compliance/compliance.mjs';
 
 const REPO = fileURLToPath(new URL('../../', import.meta.url));
 const RUNS_PER_ARM = 15; // the decision rule is written for this many
@@ -23,21 +29,30 @@ const HIDDEN_TIMEOUT_MS = 20000;
 // Never part of a run: the model must not be able to find them.
 const KEPT_BACK = ['answers', 'hidden'];
 const MODEL = 'claude-sonnet-5-6';
-const USAGE = 'usage: skill-eval check <skill> | run|calibrate|named <skill> --out <new folder> --cap <usd> [--runs <n>] [--model <id>] [--jobs 4] [--case <name>] | verdict <scored-result.json>...';
+const USAGE = 'usage: skill-eval check <skill> | run|calibrate|named <skill> --out <new folder> --cap <usd> [--runs <n>] [--model <id>] [--jobs 4] [--case <name>] | verdict <scored-result.json>... | decide <skill> --answer no --quote "<owner words>" | decide <skill> --answer run --result <scored-result.json> | cost <skill> [--result <scored-result.json>...]';
 
 class Fail extends Error {}
 class CaseFail extends Fail {}
 
 const casesDir = (repo, skill) => path.join(repo, 'evals', 'skills', skill);
 const caseNames = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((c) => fs.existsSync(path.join(dir, c, 'prompt.md'))) : []);
+export const hasCases = (repo, skill) => caseNames(casesDir(repo, skill)).length > 0;
+// The hash of a skill text, the same in every checkout: CRLF is read as LF, every other byte as it is.
+export const textHash = (bytes) => createHash('sha256').update(bytes.toString('latin1').replace(/\r\n/g, '\n'), 'latin1').digest('hex');
+
+// The folder of a skill that can be evaluated: it has a text and cases.
+function skillFolder(repo, skill) {
+  const source = path.join(repo, 'skills', skill);
+  if (!fs.existsSync(path.join(source, 'SKILL.md'))) throw new Fail(`no skill ${skill}`);
+  if (!hasCases(repo, skill)) throw new Fail(`no cases for ${skill} in evals/skills`);
+  return source;
+}
 
 // ---------- temporary plugin ----------
 // The core text goes to both arms, so the difference between them is what the skill adds to the core.
 export function buildPlugin({ repo = REPO, skill, parent = os.tmpdir(), withSkill = true, nameSkill = false }) {
-  const source = path.join(repo, 'skills', skill);
-  if (!fs.existsSync(path.join(source, 'SKILL.md'))) throw new Fail(`no skill ${skill}`);
+  const source = skillFolder(repo, skill);
   const cases = caseNames(casesDir(repo, skill));
-  if (!cases.length) throw new Fail(`no cases for ${skill} in evals/skills`);
   const core = fs.readFileSync(path.join(repo, 'CORE.md'), 'utf8').replace(/\r\n/g, '\n');
   const dir = fs.mkdtempSync(path.join(parent, 'skill-eval-'));
   fs.mkdirSync(path.join(dir, '.claude-plugin'));
@@ -168,6 +183,8 @@ export function runSkill({ repo = REPO, skill, out, mode = 'compare', runs = MOD
   const { arm } = MODES[mode];
   const plugin = buildPlugin({ repo, skill, parent: tmpRoot, withSkill: mode !== 'calibrate', nameSkill: mode === 'named' });
   try {
+    // Of the text as the run starts: it may change while the run lasts.
+    const kaizen = { skill, sha256: textHash(fs.readFileSync(path.join(repo, 'skills', skill, 'SKILL.md'))) };
     const args = evalArgs({ plugin, out: path.resolve(out), runs, model, cap, jobs, only, ablation: arm ? 'none' : 'with-without' });
     fs.mkdirSync(out, { recursive: true });
     const r = spawn('claude', args, { stdio: 'inherit' });
@@ -177,7 +194,7 @@ export function runSkill({ repo = REPO, skill, out, mode = 'compare', runs = MOD
     // The vendor calls a single arm "with", whatever the plugin holds.
     if (arm) for (const c of result.cases ?? []) c.arms = { [arm]: c.arms?.with ?? [] };
     collectRuns(result, { out, cases: casesDir(repo, skill), tmpRoot });
-    fs.writeFileSync(path.join(out, 'scored-result.json'), JSON.stringify(result, null, 1));
+    fs.writeFileSync(path.join(out, 'scored-result.json'), JSON.stringify({ ...result, kaizen }, null, 1));
     return decide([result]);
   } finally {
     fs.rmSync(plugin, { recursive: true, force: true });
@@ -386,6 +403,83 @@ export function checkCases({ repo = REPO, skill }) {
   return problems;
 }
 
+// ---------- the decision about an evaluation ----------
+const stateFile = () => path.join(os.homedir(), '.claude', 'kaizen', 'state', 'skill-eval.jsonl');
+
+// The lines of the state file. One that is not there holds nothing; what cannot be read is an error, never skipped.
+function readState(file = stateFile()) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return { text: '', entries: [] };
+    throw new Fail(`cannot read ${shellWord(file)}: ${e.code}`);
+  }
+  const entries = text.split('\n').flatMap((line, i) => {
+    if (!line.trim()) return [];
+    let entry;
+    try { entry = JSON.parse(line); } catch { /* told below */ }
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) throw new Fail(`${shellWord(file)} line ${i + 1} cannot be read`);
+    return [entry];
+  });
+  return { text, entries };
+}
+
+// The last decision recorded for that text of the skill, or undefined.
+export const decision = (skill, sha256) => readState().entries.findLast((e) => e.skill === skill && e.sha256 === sha256);
+
+// What one comparison of the skill would cost: from those results, else from its last recorded run.
+export function costText(skill, results) {
+  let usdPerRun;
+  let dates;
+  if (results) {
+    ({ usdPerRun } = decide(results));
+    dates = results.map((result) => result.startedAt);
+  } else {
+    const last = readState().entries.findLast((e) => e.skill === skill && e.answer === 'run');
+    usdPerRun = last?.usdPerRun;
+    dates = [last?.at];
+  }
+  const name = shellWord(skill);
+  if (typeof usdPerRun !== 'number' || !(usdPerRun > 0)) return `cost ${name}: unknown`;
+  const times = dates.map((date) => (typeof date === 'string' ? Date.parse(date) : NaN)).filter((time) => !Number.isNaN(time));
+  const from = times.length ? new Date(Math.max(...times)).toISOString().slice(0, 10) : 'an unknown date';
+  const runs = 2 * RUNS_PER_ARM;
+  return `cost ${name}: about ${(usdPerRun * runs).toFixed(2)} USD (${runs} runs, ${usdPerRun.toFixed(3)} USD a run, from ${from})`;
+}
+
+// Adds one line for the text the skill has now. Every refusal comes before anything is written.
+function record({ repo = REPO, skill, answer, quote, result }) {
+  const source = skillFolder(repo, skill);
+  if (answer !== 'no' && answer !== 'run') throw new Fail('--answer is no or run');
+  if (quote !== undefined && result !== undefined) throw new Fail('give --quote or --result, never both');
+  const sha256 = textHash(fs.readFileSync(path.join(source, 'SKILL.md')));
+  const entry = { schema: 1, at: new Date().toISOString(), skill, sha256, answer };
+  if (answer === 'no') {
+    if (!quote?.trim()) throw new Fail('--answer no needs --quote "<owner words>"');
+    entry.quote = quote;
+  } else {
+    if (result === undefined) throw new Fail('--answer run needs --result <scored-result.json>');
+    const [read] = readResults([result], repo);
+    const run = read?.kaizen;
+    if (!run?.skill) throw new Fail(`${shellWord(result)} names no skill: give the scored-result.json of a run of this tool`);
+    if (run.skill !== skill) throw new Fail(`${shellWord(result)} is of another skill: ${shellWord(run.skill)}`);
+    if (run.sha256 !== sha256) throw new Fail(`${shellWord(result)} is of another text of ${shellWord(skill)}: run it again`);
+    const v = decide([read]);
+    Object.assign(entry, { verdict: v.verdict, costUsd: v.costUsd, usdPerRun: v.usdPerRun, runs: v.runsWith + v.runsWithout + v.runsNamed + v.leftOut });
+  }
+  const file = stateFile();
+  // Read first, so that a broken line is told and not buried under new ones.
+  const { text } = readState(file);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    // One write of the whole line, so that two processes at once never mix theirs.
+    fs.appendFileSync(file, `${text && !text.endsWith('\n') ? '\n' : ''}${JSON.stringify(entry)}\n`);
+  } catch (e) {
+    throw new Fail(`cannot write ${shellWord(file)}: ${e.code}`);
+  }
+}
+
 // ---------- command line ----------
 // A slip in the list of files gives a believable wrong verdict, so it is refused here.
 function readResults(files, repo = REPO) {
@@ -411,8 +505,11 @@ export function main(argv, { repo, spawn, tmpRoot } = {}) {
   for (let i = 0; i < rest.length; i++) {
     if (!rest[i].startsWith('--')) { pos.push(rest[i]); continue; }
     const key = rest[i].slice(2);
-    if (!['out', 'cap', 'runs', 'model', 'jobs', 'case'].includes(key) || rest[i + 1] === undefined) throw new Fail(USAGE);
-    opt[key] = rest[++i];
+    if (!['out', 'cap', 'runs', 'model', 'jobs', 'case', 'answer', 'quote', 'result'].includes(key) || rest[i + 1] === undefined) throw new Fail(USAGE);
+    if (key !== 'result') { opt[key] = rest[++i]; continue; }
+    // --result takes every file up to the next option.
+    (opt.result ??= []).push(rest[++i]);
+    while (rest[i + 1] !== undefined && !rest[i + 1].startsWith('--')) opt.result.push(rest[++i]);
   }
   if (command === 'check' && pos.length === 1) {
     const problems = checkCases({ repo, skill: pos[0] });
@@ -423,6 +520,11 @@ export function main(argv, { repo, spawn, tmpRoot } = {}) {
     console.log(format(runSkill({ repo, spawn, tmpRoot, skill: pos[0], mode: command === 'run' ? 'compare' : command, out: opt.out, model: opt.model, only: opt.case, cap: number('cap'), runs: number('runs'), jobs: number('jobs') })));
   } else if (command === 'verdict' && pos.length) {
     console.log(format(decide(readResults(pos, repo))));
+  } else if (command === 'decide' && pos.length === 1 && !(opt.result?.length > 1)) {
+    record({ repo, skill: pos[0], answer: opt.answer, quote: opt.quote, result: opt.result?.[0] });
+    console.log(`decide ${shellWord(pos[0])}: ${opt.answer} recorded`);
+  } else if (command === 'cost' && pos.length === 1) {
+    console.log(costText(pos[0], opt.result && readResults(opt.result, repo)));
   } else throw new Fail(USAGE);
   return 0;
 }

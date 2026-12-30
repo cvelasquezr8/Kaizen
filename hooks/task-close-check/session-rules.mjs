@@ -4,7 +4,9 @@
 //   name     the rule, also listed under session-check in ../lib/hook-rules.json and in DEFAULTS below
 //   serves   the id of the function the rule serves, as F61
 //   due      the causes, as a list or from a generator, which keeps those it gave before a failure. Each is { item, key, ... }:
-//            the folder of the item it is about, and a short stable text that names the cause, never free text of the transcript
+//            the folder of the item it is about, and a short stable text that names the cause, never free text of the transcript.
+//            A cause with info, a fixed text plus ids, is only told: missing and command are not asked, and that text is one
+//            line of the Stop, with no refusal and no decision line, once for each session, rule, item and cause key
 //   missing  null when the proof is there, else the text of what is missing
 //   command  the command or skill that leaves the proof: asked in both modes, and one that is no text or an empty one is a
 //            failure of the cause
@@ -35,6 +37,12 @@
 // of tools/memory-fallback after that which printed that it saved. With none of this, a last save that answered asks for the
 // notes of that project the fallback holds and the server does not. A fact that is missing or has another shape asks nothing:
 // with no list of the tools, it is not known that none of the server was added.
+// The rule skill-eval is due when a commit of this session changed skills/<name>/SKILL.md: one that is no merge, that the HEAD
+// of a folder where the session ran git commit reaches, and whose committer time is between that call and its result, with 2
+// seconds to each side, or up to 10 minutes after a call with no result. Git is asked only for such a session; a folder that
+// only a shell knows, or one inside WSL, is left out. Its proof is a decision of tools/skill-eval for that text of the skill.
+// The line names the tool of the checkout that holds the commit, else that of KAIZEN_ROOT: a tool hashes its own checkout.
+// A skill whose checkout has no cases for it is only told.
 //
 // node session-rules.mjs --modes <guard home>...   the mode of each rule in each home
 import fs from 'node:fs';
@@ -43,6 +51,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardHome, hookRules, loadConfig, logDecision, withState } from '../lib/guard-core.mjs';
 import { errorText, shellWord } from '../../tools/compliance/compliance.mjs';
+import { gitArgs, parse } from '../lib/shell-parse.mjs';
+import { git, repoOf } from '../lib/written-repos.mjs';
+import { costText, decision, hasCases, textHash } from '../../tools/skill-eval/skill-eval.mjs';
 import { pendingNotes } from '../../tools/memory-fallback/memory-fallback.mjs';
 import { CONTEXT_LIMIT, WINDOWS, readWindows, staleness } from '../lib/usage-limits.mjs';
 
@@ -69,6 +80,13 @@ const NOT_SENT = '<tool_use_error>';
 const FALLBACK_SAVE = /memory-fallback\.mjs["']?[\s\\`]+save(?![\w-])/;
 // The line it prints once the note is written. A command that only names the tool prints none.
 const FALLBACK_SAVED = /^(?:created|updated) .+\.md\r?$/m;
+// The commands that move the folder of the shell.
+const MOVES = new Set(['cd', 'chdir', 'pushd', 'push-location', 'set-location', 'sl', 'popd', 'pop-location']);
+const GIT_PROGRAM = /(?:^|[\\/])git(?:\.exe)?$/i;
+// What two clocks may differ, and how long a call of git commit with no result may have run.
+const CLOCKS = 2000;
+const NO_RESULT = 10 * 60_000;
+const SKILL_TEXTS = ':(top,glob)skills/*/SKILL.md';
 // Names are compared with one kind of slash and without regard to letter case.
 const slashed = (text) => text.replace(/[\\/]+/g, '/').toLowerCase();
 // Whether a command holds that name whole: not as the start of a longer file name, nor after a folder whose name only ends
@@ -192,6 +210,143 @@ function archiveCommand(item, session) {
   return `node ${kaizenTool('tools/session-archive/session-archive.mjs')} --session ${word(session)} ${word(item)} --slug ${slug} --title ${word(name)} --what "<what was done>" --outputs "<files or commits>"`;
 }
 
+const shellOf = (tool) => (tool === 'PowerShell' ? 'powershell' : 'sh');
+
+// The folder that a word of a command names, seen from another one; undefined when only the shell knows it.
+function folderFrom(from, word, literal) {
+  if (!literal) return undefined;
+  let named = word.replace(/^~(?=$|[\\/])/, () => os.homedir());
+  // Git Bash writes a drive as `/c/`.
+  if (process.platform === 'win32') named = named.replace(/^\/([a-z])(?=\/|$)/i, (_, drive) => `${drive.toUpperCase()}:/`);
+  if (path.isAbsolute(named)) return path.resolve(named);
+  return from === undefined ? undefined : path.resolve(from, named);
+}
+
+// Where a move leaves the shell: the one word that is no option, the home folder for a bare one. Where a popd goes back to is
+// not followed. PowerShell may write `-Path:<folder>`, and leaves the closing bracket of a `(cd x)` on the word.
+function movedTo(from, name, { argv, literal }) {
+  if (name === 'popd' || name === 'pop-location') return undefined;
+  if (argv.length === 1) return os.homedir();
+  const words = argv.map((raw, i) => ({ word: raw.replace(/^-(?:literal)?path:/i, ''), literal: literal?.[i] !== false }))
+    .slice(1).filter(({ word }) => !word.startsWith('-'));
+  if (words.length !== 1) return undefined;
+  const { word } = words[0];
+  return folderFrom(from, /[({]/.test(word) ? word : word.replace(/[)}]+$/, ''), words[0].literal);
+}
+
+// The words of a command from its git on, when it runs one: also behind rtk, winpty or a wrapper the parser cannot look into.
+function gitWords({ name, argv, unreadable }) {
+  if (name === 'git') return argv;
+  if (name !== 'rtk' && name !== 'winpty' && (!unreadable || name === 'wsl')) return undefined;
+  const at = argv.findIndex((word) => GIT_PROGRAM.test(word));
+  return at < 0 ? undefined : argv.slice(at);
+}
+
+// The folders where a shell line runs git commit, as far as its text says. A move inside ( ), a pipeline or a wrapper stays
+// there.
+function commitFolders(command, tool, cwd) {
+  const folders = new Set();
+  let main = typeof cwd === 'string' ? cwd : undefined;
+  let inner;
+  for (const c of parse(command, shellOf(tool)).commands) {
+    if (c.wsl) continue;
+    if (!c.sub) inner = undefined;
+    else inner ??= { at: main };
+    const here = inner ?? { at: main };
+    const name = c.name.replace(/^[({@]+/, '');
+    if (MOVES.has(name)) {
+      here.at = movedTo(here.at, name, c);
+      if (!inner) main = here.at;
+      continue;
+    }
+    const words = gitWords(c);
+    if (!words) continue;
+    const { sub, dirs, gitDir, workTree } = gitArgs(words);
+    // A repository named another way than by a folder is not followed.
+    if (sub !== 'commit' || gitDir !== undefined || workTree !== undefined || Object.keys(c.env).some((key) => /^GIT_(?:DIR|WORK_TREE|COMMON_DIR)$/i.test(key))) continue;
+    let folder = here.at;
+    for (const dir of dirs) folder = folderFrom(folder, dir, c.literal?.[c.argv.indexOf(dir)] !== false);
+    if (folder !== undefined) folders.add(folder);
+  }
+  return [...folders];
+}
+
+// Git as the rule skill-eval starts it: a time limit, none of the variables of git of the caller, and nothing that a checkout
+// configures is run (git() turns the file system monitor off). A partial clone must not fetch what it lacks.
+const gitOptions = () => ({
+  timeout: 5000,
+  env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))), GIT_NO_LAZY_FETCH: '1' },
+});
+
+function gitIn(dir, args, extra) {
+  const r = git(dir, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.quotePath=false', '--no-pager', ...args], { ...gitOptions(), ...extra });
+  if (r.error || r.status !== 0) throw new Error(`git ${args[0]} failed in ${shellWord(dir)} (${r.error?.code ?? `exit ${r.status}`})`);
+  return r.stdout;
+}
+
+// The skill texts that the commits of one folder changed inside one of the windows, the newest first.
+function skillCommits(folder, windows) {
+  // A folder that is gone holds no commit, and nor does one that is in no repository.
+  if (!fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const { top, failed } = repoOf(folder, gitOptions());
+  if (failed) throw new Error(`git cannot tell the repository of ${shellWord(folder)}`);
+  if (!top) return [];
+  const since = Math.floor(Math.min(...windows.map(([from]) => from)) / 1000);
+  // --ignore-missing: a repository with no commit yet has no HEAD to read.
+  const log = gitIn(top, ['log', '--no-merges', '--ignore-missing', `--max-age=${since}`, '--no-renames', '--no-relative', '--no-ext-diff',
+    '--no-textconv', '--no-show-signature', '--name-status', '--format=%x01%H %ct', 'HEAD', '--', SKILL_TEXTS]);
+  return log.split('\x01').flatMap((block) => {
+    const [head, ...rows] = block.split('\n');
+    const [commit, seconds] = head.split(' ');
+    const at = Number(seconds) * 1000;
+    if (!windows.some(([from, to]) => at >= from && at <= to)) return [];
+    return rows.flatMap((row) => {
+      const [, status, name] = /^([A-Z])\tskills\/([^/]+)\/SKILL\.md\r?$/.exec(row) ?? [];
+      return name === undefined ? [] : [{ name, at, top, commit, gone: status === 'D' }];
+    });
+  });
+}
+
+// The tool that records the decision: that of the checkout that holds the commit when it has one, as a tool records the text of
+// its own checkout, else that of Kaizen.
+function evalTool(top) {
+  const tool = 'tools/skill-eval/skill-eval.mjs';
+  const own = path.join(top, tool);
+  return fs.existsSync(own) ? word(own.split(path.sep).join('/')) : kaizenTool(tool);
+}
+
+// The skills that the commits of those calls changed, each with the text the last one gave it, unless it deleted the skill. A
+// folder that cannot be read leaves the others, and its failure is thrown after them.
+function* changedSkills(calls) {
+  const folders = new Map(); // folder -> the windows of its calls
+  for (const { folders: named, start, end = start + NO_RESULT } of calls) {
+    for (const folder of named) folders.set(folder, [...(folders.get(folder) ?? []), [start - CLOCKS, end + CLOCKS]]);
+  }
+  let failure;
+  const tried = (use) => {
+    try {
+      return use();
+    } catch (err) {
+      failure ??= err;
+    }
+  };
+  const latest = new Map();
+  for (const [folder, windows] of folders) {
+    for (const change of tried(() => skillCommits(folder, windows)) ?? []) {
+      if (!(latest.get(change.name)?.at >= change.at)) latest.set(change.name, change);
+    }
+  }
+  for (const [name, { top, commit, gone }] of latest) {
+    if (gone) continue;
+    const skill = tried(() => {
+      const bytes = gitIn(top, ['cat-file', 'blob', `${commit}:skills/${name}/SKILL.md`], { encoding: 'latin1' });
+      return { name, top, sha256: textHash(Buffer.from(bytes, 'latin1')), cases: hasCases(top, name) };
+    });
+    if (skill) yield skill;
+  }
+  if (failure) throw failure;
+}
+
 export const RULES = [{
   name: 'handoff',
   serves: 'F61',
@@ -237,6 +392,19 @@ export const RULES = [{
       ? `${tool} pending --project ${project}, save each one with mem_save, then ${tool} carried <id> --project ${project} --version <version> --as <memory id>`
       : `${tool} save --project <project> --title "<title>" --type <type> --content "<what was decided and done>"`;
   },
+}, {
+  name: 'skill-eval',
+  serves: 'F07',
+  // One cause for each skill and item. Git is asked only when the session has a call of git commit.
+  *due({ items, commits }) {
+    if (!commits?.size) return;
+    for (const { name, top, sha256, cases } of changedSkills(commits.values())) {
+      const info = cases ? undefined : `the skill ${shellWord(name)} changed and has no cases: nothing to decide`;
+      for (const { dir } of items) yield { item: dir, key: `${name} ${sha256.slice(0, 12)}`, name, top, sha256, info };
+    }
+  },
+  missing: ({ name, sha256 }) => (decision(name, sha256) ? null : `the skill ${shellWord(name)} changed and nobody decided about its evaluation`),
+  command: ({ name, top }) => `ask the owner whether to run its evaluation (${costText(name)}), then node ${evalTool(top)} decide ${word(name)} --answer no --quote "<owner words>", or --answer run --result <scored-result.json> after the run`,
 }];
 
 const ENTRY = 'session-check';
@@ -357,6 +525,28 @@ function readMemory(seen, entry) {
   }
 }
 
+// The calls of git commit of the session, by the id of the call: the folders, when each was made and when its result came.
+// One that runs in the background has no result to go by.
+function readCommits(seen, entry) {
+  const content = entry?.message?.content;
+  if (!Array.isArray(content)) return;
+  for (const item of content) {
+    if (item?.type === 'tool_result') {
+      const call = seen.commits?.get(item.tool_use_id);
+      if (!call || call.background) continue;
+      // A result with no time does not tell when the call ended.
+      if (isTime(entry.timestamp)) call.end = Date.parse(entry.timestamp);
+      else seen.commits.delete(item.tool_use_id);
+    }
+    if (item?.type !== 'tool_use' || !SHELL_TOOLS.includes(item.name)) continue;
+    const command = item.input?.command;
+    // Only a line that holds the word is parsed, so that a long transcript stays cheap.
+    if (typeof command !== 'string' || !command.includes('commit') || !isTime(entry.timestamp)) continue;
+    const folders = commitFolders(command, item.name, entry.cwd);
+    if (folders.length) (seen.commits ??= new Map()).set(item.id, { folders, start: Date.parse(entry.timestamp), background: item.input.run_in_background === true });
+  }
+}
+
 // What one entry of this session tells the rules, kept in seen: a rule that needs something of the transcript reads it here.
 // An entry of a subagent tells nothing: it is not what the session itself did.
 function readEntry(seen, entry) {
@@ -364,6 +554,7 @@ function readEntry(seen, entry) {
   readContext(seen, entry);
   readWrites(seen, entry);
   readMemory(seen, entry);
+  readCommits(seen, entry);
 }
 
 // The collector of one Stop: entry(entry, line) for each entry of the transcript, with its line number, then facts(found) with
@@ -441,8 +632,8 @@ function markSaid(file, found) {
 }
 
 // facts: what the collector tells, with items: [{ dir, name }] of the session. modes: as sessionModes answers. home: the guard
-// home that keeps what was said. Returns { refusals, lines }: the lines of the refusal, and one for each thing that failed, one
-// at most for a rule.
+// home that keeps what was said. Returns { refusals, lines }: the lines of the refusal, and one for each thing that is only told
+// or that failed, one failure at most for a rule.
 // Nothing is asked, and nothing read, with no rule or no item.
 export function askSession({ rules = RULES, facts, modes, home = guardHome(), session = '' }) {
   const refusals = [];
@@ -487,15 +678,21 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
     const fails = (where, err) => { if (failure) others += 1; else failure = `${where}: ${whyOf(err)}`; };
     try {
       for (const cause of rule.due(told)) try {
+        const item = path.basename(cause.item);
+        const key = `${rule.name} ${item} ${String(cause.key).replace(/[\s%]/g, (c) => encodeURIComponent(c))}`;
+        // What is only told is kept under a key of its own, so that a question of the same cause is still asked.
+        if (cause.info) {
+          found.push({ key: `${key} info`, rule, item, info: printable(`task-close-check: ${rule.serves} in ${shellWord(item)}: ${cause.info}`) });
+          continue;
+        }
         const what = rule.missing(cause, told);
         if (!what) continue;
-        const item = path.basename(cause.item);
         // Asked in log mode too: a trial in that mode shows a command that fails.
         const command = rule.command(cause, told);
         if (typeof command !== 'string' || !command) throw new Error('it gives no command');
         const reason = `${rule.serves} in ${shellWord(item)}: ${what}`;
         const refusal = modes.modeOf(rule.name) === 'enforce' ? printable(`task-close-check: ${reason}: ${command}`) : undefined;
-        found.push({ key: `${rule.name} ${item} ${String(cause.key).replace(/[\s%]/g, (c) => encodeURIComponent(c))}`, rule, item, cause: cause.key, reason: printable(reason), refusal });
+        found.push({ key, rule, item, cause: cause.key, reason: printable(reason), refusal });
       } catch (err) {
         fails(` in ${shellWord(path.basename(String(cause?.item)))}`, err);
       }
@@ -516,7 +713,11 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
   }
   const unwritten = [];
   let why;
-  for (const { rule, item, cause, reason, refusal } of fresh) {
+  for (const { rule, item, cause, reason, refusal, info } of fresh) {
+    if (info) {
+      lines.push(info);
+      continue;
+    }
     // The line of the handoff of an item holds the command of its archive, so one line says both.
     const inHandoffLine = rule.name === 'archive' && fresh.some((other) => other.rule.name === 'handoff' && other.item === item && other.refusal);
     if (refusal && !inHandoffLine) refusals.push(refusal);
