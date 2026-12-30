@@ -13,7 +13,7 @@ async function leave(id, status, summary, now, { named = [], artifact = null } =
     const { writeResult } = await import('../../checks/schedule.mjs');
     writeResult(os.homedir(), { schema: 1, id, at: new Date(now).toISOString(), status, summary, named, artifact });
   } catch (e) {
-    console.error(`schedule result ${id} not written: ${e.code ?? 'error'}`);
+    console.error(`schedule result ${id} not written: ${e.code ?? e.name}`);
   }
 }
 

@@ -191,7 +191,7 @@ async function baseline(args) {
 
 // week.mjs reads checks/, which the installer does not copy, so this command loads it, through report-results.mjs, only where that folder is.
 async function week(args) {
-  if (!fs.existsSync(new URL('../../checks/liveness.mjs', import.meta.url))) { console.error('week: runs from the Kaizen repository only'); return 1; }
+  if (!fs.existsSync(new URL('../../checks', import.meta.url))) { console.error('week: runs from the Kaizen repository only'); return 1; }
   return (await import('../daily/report-results.mjs')).weekly(args);
 }
 

@@ -327,7 +327,7 @@ test('a surprise audit that is not the scheduled one writes no result', () => {
   nothingLeft(w);
 });
 
-test('the other commands of the surprise audit, and an option it does not know, write no result', () => {
+test('the other commands of the surprise audit, and a command line that is wrong before the command is known, write no result', () => {
   const w = sampleWorld(12, false);
   const gone = path.join(w.dir, 'gone');
   for (const args of [
@@ -405,7 +405,9 @@ for (const how of ['missing', 'with a syntax error']) {
     COMMANDS.forEach(([name, ids, args], i) => {
       const { seen, stderr, w } = outcome(copy, args);
       assert.deepEqual(seen, unchanged[i], `${name}: ${stderr}`);
-      assert.match(stderr, new RegExp(`^${ids.map((id) => `schedule result ${id} not written: \\w+\n`).join('')}$`), name);
+      // An error with a code is named by it, one with no code by its type.
+      const cause = how === 'missing' ? '\\w+' : 'SyntaxError';
+      assert.match(stderr, new RegExp(`^${ids.map((id) => `schedule result ${id} not written: ${cause}\n`).join('')}$`), name);
       nothingLeft(w);
     });
   });
@@ -436,6 +438,17 @@ test('a weekly report module that cannot be loaded is failed for both reports an
   const r = node(w, [path.join(copy, 'tools', 'metrics', 'metrics.mjs'), 'week', '--out', w.out, '--root', w.root]);
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /SyntaxError/);
+  assert.deepEqual(said(w, 'F13'), failed('the weekly report ended with exit 1'));
+  assert.deepEqual(said(w, 'F14'), failed(NOT_MADE));
+});
+
+test('a checkout with no liveness module is no installed copy: the weekly run ends with 1 and replaces the earlier ok of both reports', () => {
+  const copy = checkout('missing', path.join('checks', 'liveness.mjs'));
+  const w = world();
+  assert.equal(week(w).status, 0);
+  assert.deepEqual([result(w, 'F13').status, result(w, 'F14').status], ['ok', 'ok']);
+  const r = node(w, [path.join(copy, 'tools', 'metrics', 'metrics.mjs'), 'week', '--out', w.out, '--root', w.root]);
+  assert.equal(r.status, 1, r.stderr);
   assert.deepEqual(said(w, 'F13'), failed('the weekly report ended with exit 1'));
   assert.deepEqual(said(w, 'F14'), failed(NOT_MADE));
 });
