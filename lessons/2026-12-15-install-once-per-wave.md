@@ -1,6 +1,7 @@
 # Lesson: install once per wave in a shared checkout
 
 - Date: 2026-12-15
+- Cue key: install-from-shared-checkout
 - Cue: hub log of a wave of parallel sessions on the Kaizen repo: "per-task installs break in a shared checkout (the installer copies uncommitted files of parallel sessions)".
 - Signal: a task that needed more than one fix (an install had to be redone after other sessions committed).
 - Lesson: when several sessions share one checkout, no session installs its own task. The hub installs once per wave, after every session of the wave has committed, then runs doctor and the install check.

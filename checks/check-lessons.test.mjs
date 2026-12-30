@@ -382,3 +382,117 @@ test('privacy: lessons carry no task id, no drive path and no private term', () 
     for (const t of terms) assert.ok(!text.toLowerCase().includes(t), `${f} has a private term`);
   }
 });
+
+// The ladder of the library: the dated files of lessons/, each with its cue key and, from the second of a key on, a next step.
+const lesson = (key, step) => `# Lesson: demo\n\n- Date: 2026-01-01\n${key === undefined ? '' : `- Cue key: ${key}\n`}${step === undefined ? '' : `- Next step: ${step}\n`}- Cue: a cue.\n`;
+// A scratch root whose lessons/ holds those files, by their name with no `.md`.
+const libraryOf = (lessons) => setup({ kaizenFiles: Object.fromEntries(Object.entries(lessons).map(([name, text]) => [`lessons/${name}.md`, text])) });
+const library = (s) => run(['--library', '--kaizen-root', s.kz]);
+const keysOf = (s) => run(['--keys', '--kaizen-root', s.kz]);
+const printed = (r, code, lines) => assert.deepEqual([r.code, r.out.split('\n'), r.err], [code, [...lines, ''], '']);
+const needsStep = (n, key) => `is lesson ${n} of the key ${key} and lacks - Next step: script:, hook: or none: with a path, "to build" or a reason`;
+const BAD_STEP = 'has a next step that is not script:, hook: or none: with a text';
+
+const SHIPPED = {
+  '2026-12-05-inherited-input-rules': 'inherited-input-rule-missed',
+  '2026-12-10-codex-no-prompt-flags': 'codex-called-without-wrapper',
+  '2026-12-15-board-edits-by-cell': 'board-row-broken-by-split',
+  '2026-12-15-changelog-cap-at-wave-close': 'changelog-over-cap',
+  '2026-12-15-install-once-per-wave': 'install-from-shared-checkout',
+  '2026-12-15-rule-retirement-review': 'unpracticed-rules-review',
+  '2026-12-26-context-limit-cost': 'limit-without-probe',
+  '2026-12-27-run-tests-that-read-the-text': 'tests-not-run-for-changed-text',
+  '2026-12-27-worker-effort-by-tier': 'worker-effort-choice',
+  '2026-12-28-file-lists-follow-layouts': 'closed-list-misses-layout',
+  '2026-12-28-security-lens-bundle': 'security-lens-misses',
+};
+
+test('ladder: the shipped library passes, and each shipped lesson has its key', () => {
+  const r = run(['--library', '--kaizen-root', REPO]);
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.match(r.out, /^LIBRARY OK \d+ lessons, \d+ keys\n$/);
+  const listed = run(['--keys', '--kaizen-root', REPO]).out.split('\n');
+  for (const [file, key] of Object.entries(SHIPPED)) {
+    assert.match(read(`lessons/${file}.md`), new RegExp(`^- Date: [^\\r\\n]*\\r?\\n- Cue key: ${key}\\r?$`, 'm'), file);
+    assert.ok(listed.some((l) => l.startsWith(`${key} `) && l.includes(`${file}.md`)), key);
+  }
+});
+
+test('ladder: a first key needs no next step; of three lessons with one key the second and third need it, and the three forms pass', () => {
+  // Written out of order: the later lesson is the one whose name sorts later. The first of a key is not judged on its step.
+  const s = libraryOf({ '2026-01-03-c': lesson('k'), '2026-01-02-b': lesson('k'), '2026-01-01-a': lesson('k', 'later'), '2026-01-04-d': lesson('other-2') });
+  printed(library(s), 1, [`FAIL lessons/2026-01-02-b.md | ${needsStep(2, 'k')}`, `FAIL lessons/2026-01-03-c.md | ${needsStep(3, 'k')}`, 'LIBRARY FAIL 2/4']);
+  write(`${s.kz}/lessons/2026-01-02-b.md`, lesson('k', 'script: tools/x.mjs'));
+  write(`${s.kz}/lessons/2026-01-03-c.md`, lesson('k', 'hook: to build'));
+  write(`${s.kz}/lessons/2026-01-05-e.md`, lesson('k', 'none:the cause is gone'));
+  printed(library(s), 0, ['LIBRARY OK 5 lessons, 2 keys']);
+});
+
+test('ladder: no key, a key that is no slug, an empty next step, another word and a word with nothing after it are named with exit 1, and a bad key counts for no key', () => {
+  const s = libraryOf({
+    '2026-01-01-none': lesson(),
+    '2026-01-02-capital': lesson('Not-a-slug'),
+    '2026-01-03-dash': lesson('k-'),
+    '2026-01-04-empty': lesson(''),
+    // The last line of a file counts, in both directions.
+    '2026-01-05-last-bad': `${lesson('k')}- Cue key: two words\n`,
+    // A value is cut at 80 characters, and one a shell would act on is printed as data.
+    '2026-01-06-long': lesson(`a$${'b'.repeat(100)}`),
+    '2026-01-07-last-good': `\uFEFF${lesson('K')}- Cue key: k\n`.replace(/\n/g, '\r\n'),
+    '2026-01-08-empty-step': lesson('k', ''),
+    '2026-01-09-word': lesson('k', 'todo: write it'),
+    '2026-01-10-bare': lesson('k', 'script:'),
+    '2026-01-11-no-colon': lesson('k', 'hook to build'),
+    // A file that is no lesson of the library is not judged.
+    notes: 'x\n',
+  });
+  printed(library(s), 1, [
+    'FAIL lessons/2026-01-01-none.md | lacks - Cue key:',
+    'FAIL lessons/2026-01-02-capital.md | has a cue key that is no slug: Not-a-slug',
+    'FAIL lessons/2026-01-03-dash.md | has a cue key that is no slug: k-',
+    'FAIL lessons/2026-01-04-empty.md | has a cue key that is no slug: ',
+    'FAIL lessons/2026-01-05-last-bad.md | has a cue key that is no slug: two words',
+    `FAIL lessons/2026-01-06-long.md | has a cue key that is no slug: 'a\\x24${'b'.repeat(78)}'`,
+    `FAIL lessons/2026-01-08-empty-step.md | ${needsStep(2, 'k')}`,
+    `FAIL lessons/2026-01-09-word.md | ${BAD_STEP}`,
+    `FAIL lessons/2026-01-10-bare.md | ${BAD_STEP}`,
+    `FAIL lessons/2026-01-11-no-colon.md | ${BAD_STEP}`,
+    'LIBRARY FAIL 10/11',
+  ]);
+});
+
+test('ladder: --keys prints each key with its count and names in order, with and without an item folder', () => {
+  const s = libraryOf({ '2026-01-03-c': lesson('b'), '2026-01-01-a': lesson('b'), '2026-01-02-b': lesson('a-z'), '2026-01-04-d': lesson('a'), '2026-01-05-e': lesson('Bad') });
+  const lines = ['a 1: 2026-01-04-d.md', 'a-z 1: 2026-01-02-b.md', 'b 2: 2026-01-01-a.md, 2026-01-03-c.md'];
+  printed(keysOf(s), 0, lines);
+  // The item folder is accepted and not read, and nothing is judged.
+  printed(run([`${s.dir}/no-such-item`, '--keys', '--kaizen-root', s.kz]), 0, lines);
+  printed(run(['--keys', s.item], { KAIZEN_ROOT: s.kz }), 0, lines);
+});
+
+test('ladder: a lessons/ that is not there and a file that cannot be read are FAIL lines, wrong mixes of arguments are exit 2, and the item mode prints what it did', () => {
+  const s = libraryOf({ '2026-01-01-a': lesson('k') });
+  const nowhere = { kz: `${s.dir}/nowhere` };
+  for (const [r, last] of [[library(nowhere), ['LIBRARY FAIL 0/0']], [keysOf(nowhere), []]]) {
+    const [first, ...rest] = r.out.split('\n');
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.ok(first.startsWith('FAIL lessons/ | cannot be read: ENOENT'), r.out);
+    assert.deepEqual(rest, [...last, '']);
+  }
+  // A folder with the name of a lesson cannot be read as one.
+  fs.mkdirSync(`${s.kz}/lessons/2026-01-02-held.md`);
+  for (const [r, last] of [[library(s), 'LIBRARY FAIL 1/2'], [keysOf(s), 'k 1: 2026-01-01-a.md']]) {
+    const [first, ...rest] = r.out.split('\n');
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.ok(first.startsWith('FAIL lessons/2026-01-02-held.md | cannot be read: EISDIR'), r.out);
+    assert.deepEqual(rest, [last, '']);
+  }
+  for (const args of [['--library', s.item], [s.item, '--library'], ['--library', '--keys'], ['--keys', '--library'], ['--keys', s.item, s.item], ['--library', '--bogus']]) {
+    const r = run(args);
+    assert.deepEqual([r.code, r.out], [2, ''], `${args.join(' ')}\n${r.err}`);
+    assert.match(r.err, /^usage: .*--library.*--keys/, args.join(' '));
+  }
+  // The mode with an item folder keeps its answer: a file with no cue key still routes a lesson of an item.
+  const item = setup({ log: todo('- 2026-01-01: Lesson: a kaizen lesson file.'), routing: table(row('2026-01-01', 'a kaizen lesson file', 'kaizen', 'lessons/2026-01-01-a.md', 'x')), kaizenFiles: { 'lessons/2026-01-01-a.md': GOOD } });
+  printed(check(item), 0, ['PASS 2026-01-01 a kaizen lesson file. -> kaizen', 'LESSONS OK 1/1 routed']);
+});

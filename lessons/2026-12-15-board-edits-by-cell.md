@@ -1,6 +1,7 @@
 # Lesson: edit board rows by cell from a real table parser
 
 - Date: 2026-12-15
+- Cue key: board-row-broken-by-split
 - Cue: hub log: "board edits that split rows on " | " lost the appended Detail text on rows with an empty Validator cell".
 - Signal: owner-visible slip found by the hub; three rows had to be repaired.
 - Lesson: change a board row through a Markdown table parser and set cells by column index; never rebuild a row from a naive split on " | ".

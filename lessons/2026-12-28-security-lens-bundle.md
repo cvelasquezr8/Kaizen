@@ -1,6 +1,7 @@
 # Lesson: seven extra lines in the security reviewer's brief found no more known defects, so they stay out
 
 - Date: 2026-12-28
+- Cue key: security-lens-misses
 - Cue: a review of a shell guard change missed confirmed bypasses, and the proposal was to add a bundle of seven lines to the security lens of the risk panel: a threat model, the usual attack classes, a comparison of base and candidate, no dropping of a candidate finding for low confidence alone, and running the lens in full even after a failed spec rule.
 - Signal: none of the three loop signals. The owner asked for the bundle on the condition that a probe showed it helps.
 - Lesson: keep the security lens brief as it is. A strong model given the short brief already found the same known defects.

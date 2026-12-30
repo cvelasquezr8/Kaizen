@@ -1,6 +1,7 @@
 # Lesson: a closed list of files follows the layouts in use
 
 - Date: 2026-12-28
+- Cue key: closed-list-misses-layout
 - Cue: hub log, 13:37: "a closed list of files must follow the layouts in use".
 - Signal: a CONFIRMED finding on the tool that copies the evidence for a surprise audit.
 - Lesson: before a tool gets a closed list of file names or folders to read, list the layouts the real items use and take the list from them; what the list leaves out is named in the output, never skipped in silence.

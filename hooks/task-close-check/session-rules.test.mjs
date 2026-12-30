@@ -1827,3 +1827,250 @@ fs.statSync = (file, ...rest) => { if (String(file).endsWith('checkout')) throw 
     assert.deepEqual(w.made(), [`would-deny handoff ${ALPHA} context ${when(1)}`], label);
   }
 });
+
+// The rule of the lesson ladder, on the hook of this checkout: a scratch Kaizen checkout, whose name holds a blank, and its
+// library. The transcript carries the calls that wrote a lesson.
+const cueLesson = (key, step) => `# Lesson\n\n- Date: 2026-01-01\n- Cue key: ${key}\n${step === undefined ? '' : `- Next step: ${step}\n`}`;
+const FIRST = 'lessons/2026-01-01-first.md';
+const SECOND_NAME = '2026-01-02-second.md';
+const SECOND = `lessons/${SECOND_NAME}`;
+const NEEDS_STEP = 'is lesson 2 of the key k and lacks - Next step: script:, hook: or none: with a path, "to build" or a reason';
+const BAD_STEP = 'has a next step that is not script:, hook: or none: with a text';
+const slash = (file) => file.split(path.sep).join('/');
+const ladderLine = (checkout, problem = NEEDS_STEP, item = ALPHA) => {
+  const check = `node '${slash(checkout)}/checks/check-lessons.mjs'`;
+  return `task-close-check: F04 in ${item}: ${SECOND} ${problem}: see the keys in use with ${check} --keys --kaizen-root '${slash(checkout)}', correct the lesson, then run ${check} --library --kaizen-root '${slash(checkout)}'`;
+};
+// The library holds a first lesson of the key k; a case puts the others.
+function ladderWorld(t) {
+  const w = world(t);
+  const put = (file, text, at = co) => {
+    const full = path.join(at, file);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, text);
+    return full;
+  };
+  const checkout = (name, files = ['CORE.md', 'checks/check-lessons.mjs']) => {
+    const dir = path.join(w.base, name);
+    for (const file of files) put(file, '', dir);
+    put(FIRST, cueLesson('k'), dir);
+    return dir;
+  };
+  const co = checkout('kaizen copy');
+  const stop = (lines, options) => w.stop({ real: true, lines, ...options });
+  return { ...w, co, checkout, put, stop };
+}
+// A call of an edit tool, from an entry of that folder.
+const edited = (file, { name = 'Write', key = 'file_path', cwd, at = 1 } = {}) => {
+  const id = `toolu_${calls += 1}`;
+  return [
+    line('assistant', [{ type: 'tool_use', id, name, input: { [key]: file } }], { timestamp: when(at), cwd }),
+    line('user', [{ type: 'tool_result', tool_use_id: id, content: 'done' }], { timestamp: when(at), cwd }),
+  ];
+};
+const marked = (lines, extra) => lines.map((l) => JSON.stringify({ ...JSON.parse(l), ...extra }));
+// The time of a call that is made that long after the file was last changed.
+const sinceChange = (file, ms) => {
+  const stat = fs.statSync(file);
+  return new Date(Math.floor(Math.max(stat.ctimeMs, stat.birthtimeMs)) + ms).toISOString();
+};
+
+test('ladder: a session that wrote a second lesson with no next step is asked the exact line with exit 2, and the Stop after it is silent', (t) => {
+  const w = ladderWorld(t);
+  // The tools of the checkout, so that the printed commands run as they are.
+  for (const folder of ['hooks', 'tools']) fs.cpSync(path.join(repo, folder), path.join(w.co, folder), { recursive: true, filter: kept });
+  fs.copyFileSync(path.join(repo, 'checks', 'check-lessons.mjs'), path.join(w.co, 'checks', 'check-lessons.mjs'));
+  const lines = edited(w.put(SECOND, cueLesson('k')));
+  const r = w.stop(lines);
+  refused(r, [ladderLine(w.co)], 'the second lesson');
+  assert.equal(r.stdout, '');
+  assert.deepEqual(w.made(), [`deny lesson-ladder ${ALPHA} ${unit(SECOND_NAME, cueLesson('k'))}`]);
+  assert.deepEqual([w.decisions()[0].serves, w.decisions()[0].reason], ['F04', `F04 in ${ALPHA}: ${SECOND} ${NEEDS_STEP}`]);
+  silent(w.stop(lines));
+
+  const commands = stderrLines(r)[0].split(': see the keys in use with ')[1].split(', correct the lesson, then run ');
+  const [keys, library] = commands.map((command) => {
+    const [{ argv }] = parse(command, 'sh').commands;
+    return spawnSync(process.execPath, argv.slice(1), { cwd: w.base, encoding: 'utf8' });
+  });
+  assert.deepEqual([keys.status, keys.stdout], [0, `k 2: 2026-01-01-first.md, ${SECOND_NAME}\n`], keys.stderr);
+  assert.deepEqual([library.status, library.stdout], [1, `FAIL ${SECOND} | ${NEEDS_STEP}\nLIBRARY FAIL 1/2\n`], library.stderr);
+
+  // One cause for each item of the session, and log mode records it with nothing printed.
+  const logged = ladderWorld(t);
+  logged.guards({ mode: 'log' });
+  logged.item('002 - Beta');
+  silent(logged.stop(edited(logged.put(SECOND, cueLesson('k')))));
+  assert.deepEqual(logged.made(), [ALPHA, '002 - Beta'].map((item) => `would-deny lesson-ladder ${item} ${unit(SECOND_NAME, cueLesson('k'))}`));
+});
+
+test('ladder: no lesson written, a good lesson beside a bad one of others, and a command that only read the bad one are asked nothing', (t) => {
+  const w = ladderWorld(t);
+  const bad = w.put(SECOND, cueLesson('k'));
+  nothing(w, w.stop(call(1, 'Bash', { command: 'git status && git log -- lessons' })), 'no lesson');
+  nothing(w, w.stop(edited(w.put('lessons/2026-01-03-good.md', cueLesson('other')))), 'a good one');
+  // Later than the file was changed: the command only reads it.
+  const at = sinceChange(bad, 60_000);
+  for (const command of [`cat '${slash(bad)}'`, `cat ${SECOND}`, `grep -n Cue ${SECOND} | head`, `git diff -- ${SECOND}`, `git add ${SECOND} && git commit -qm c`]) {
+    nothing(w, w.stop(committed(w.co, { at, end: at, command })), command);
+  }
+  const close = sinceChange(bad, 2500);
+  nothing(w, w.stop(committed(w.co, { at: close, end: close, command: `cat ${SECOND}` })), '2.5 seconds after the change');
+});
+
+test('ladder: by an edit tool, by a shell command with an absolute path and with one relative to the folder of its entry; a failed call, a subagent, a copy of another session, a folder that is no Kaizen checkout and lessons/README.md ask nothing', (t) => {
+  // One Stop in a world of its own, with the bad lesson there.
+  const made = (build) => {
+    const w = ladderWorld(t);
+    const file = w.put(SECOND, cueLesson('k'));
+    return { w, r: w.stop(build(w, file)) };
+  };
+  const asked = (label, build) => {
+    const { w, r } = made(build);
+    refused(r, [ladderLine(w.co)], label);
+  };
+  const quiet = (label, build) => {
+    const { w, r } = made(build);
+    nothing(w, r, label);
+  };
+  // A shell call whose entry is in the folder away from the checkout, unless given.
+  const shell = (command, { cwd, tool, ...rest } = {}) => (w, file) => committed(cwd?.(w) ?? w.base, { command: command(w, file), tool, ...rest });
+  const inside = { cwd: (w) => w.co };
+
+  for (const [name, key] of [['Write', 'file_path'], ['Edit', 'file_path'], ['MultiEdit', 'file_path'], ['NotebookEdit', 'notebook_path']]) {
+    asked(name, (w, file) => edited(file, { name, key }));
+  }
+  asked('a relative path of an edit tool', (w) => edited(SECOND, { cwd: w.co }));
+  asked('an absolute path', shell((w, file) => `echo x >> '${slash(file)}'`));
+  asked('the path of the system', shell((w, file) => `echo x >> "${file}"`));
+  asked('a relative path', shell(() => `echo x >> ${SECOND}`, inside));
+  asked('from a subfolder', shell(() => `echo x >> ../${SECOND}`, { cwd: (w) => path.join(w.co, 'checks') }));
+  asked('a moved folder', shell((w) => `cd '${slash(w.co)}' && sed -i s/a/b/ ${SECOND}`));
+  asked('into lessons', shell(() => `cd lessons && echo x >> ${SECOND_NAME}`, inside));
+  asked('the home folder', shell(() => `echo x >> ~/"kaizen copy"/${SECOND}`));
+  asked('a heredoc', shell(() => `cat > ${SECOND} <<'EOF'\ntext\nEOF`, inside));
+  asked('a script that names it', shell(() => `node -e "require('fs').appendFileSync('${SECOND}', '')"`, inside));
+  asked('a script from a heredoc', shell(() => `python - <<'PY'\nopen('${SECOND}', 'a')\nPY`, inside));
+  asked('PowerShell', shell(() => `Set-Content -Path:lessons\\${SECOND_NAME} x`, { ...inside, tool: 'PowerShell' }));
+  asked('a variable of PowerShell that takes the path', shell(() => `$f = "lessons\\${SECOND_NAME}"; Add-Content $f x`, { ...inside, tool: 'PowerShell' }));
+  if (process.platform === 'win32') asked('a drive as Git Bash writes it', shell((w, file) => `echo x >> '${slash(file).replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`)}'`));
+  asked('1.9 seconds after the change', (w, file) => {
+    const at = sinceChange(file, 1900);
+    return committed(w.co, { at, end: at, command: `cat ${SECOND}` });
+  });
+  asked('a later call that failed', (w, file) => [...edited(file), ...committed(w.co, { command: `echo x >> ${SECOND}`, failed: true })]);
+  // A very long word, and very many dates on one line, cost no time that grows with their square.
+  const long = ladderWorld(t);
+  long.put(SECOND, cueLesson('k'));
+  const heavy = `echo ${'a'.repeat(300_000)} '${'2026-01-01-x '.repeat(20_000)}' >> ${SECOND}`;
+  refused(long.stop(committed(long.co, { command: heavy }), { run: (program, args, options) => spawnSync(program, args, { ...options, timeout: 30_000 }) }), [ladderLine(long.co)], 'a long command');
+
+  quiet('an edit that failed', (w, file) => committed(w.base, { tool: 'Write', failed: true }).map((l) => l.replace('"command":"git commit -qm c"', `"file_path":${JSON.stringify(file)}`)));
+  quiet('a command that failed', shell(() => `echo x >> ${SECOND}`, { ...inside, failed: true }));
+  quiet('a subagent', (w, file) => marked(edited(file), { isSidechain: true }));
+  quiet('another session', (w, file) => marked(edited(file), { sessionId: 'sess-other' }));
+  for (const [label, files] of [['no CORE.md', ['checks/check-lessons.mjs']], ['no lesson check', ['CORE.md']]]) {
+    quiet(label, (w) => edited(w.put(SECOND, cueLesson('k'), w.checkout(label, files))));
+  }
+  quiet('README.md of lessons and a file with no date', (w) => [...edited(w.put('lessons/README.md', 'x')), ...edited(w.put('lessons/notes.md', 'x'))]);
+  quiet('a dated file that is not directly in lessons/', (w) => [...edited(w.put(`lessons/old/${SECOND_NAME}`, 'x')), ...edited(w.put(`docs/lessons-${SECOND_NAME}`, 'x'))]);
+  quiet('a second checkout where that file is the first of its key', (w) => {
+    const other = w.checkout('other');
+    fs.rmSync(path.join(other, FIRST));
+    return edited(w.put(SECOND, cueLesson('k'), other));
+  });
+  for (const command of [`echo x >> "$ROOT/${SECOND}"`, `echo x >> \${ROOT}/${SECOND}`, `echo x >> $(pwd)/${SECOND}`, `cd "$ROOT" && echo x >> ${SECOND}`, `echo x >> "$ROOT/../${SECOND}"`]) {
+    quiet(command, shell(() => command, inside));
+  }
+  quiet('a variable of PowerShell', shell(() => `Set-Content $env:ROOT\\lessons\\${SECOND_NAME} x`, { ...inside, tool: 'PowerShell' }));
+
+  // A value of another shape, or a missing one, asks nothing, and what the other rules read stays.
+  const w = ladderWorld(t);
+  const file = w.put(SECOND, cueLesson('k'));
+  const shaped = (change) => committed(w.co, { command: `echo x >> ${SECOND}` }).map((text) => {
+    const entry = JSON.parse(text);
+    change(entry, entry.message.content[0].input);
+    return JSON.stringify(entry);
+  });
+  nothing(w, w.stop(shaped((entry) => { delete entry.cwd; })), 'no folder');
+  silent(w.stop([
+    over(1),
+    ...shaped((entry) => { entry.cwd = 7; }),
+    ...shaped((entry) => { entry.timestamp = 7; }),
+    ...shaped((entry) => { delete entry.timestamp; }),
+    ...shaped((entry, input) => { if (input) input.command = [`cat ${file}`]; }),
+    ...shaped((entry, input) => { if (input) entry.message.content[0].input = null; }),
+    ...edited({ path: file }),
+  ]));
+  assert.deepEqual(w.made(), [`would-deny handoff ${ALPHA} context ${when(1)}`]);
+});
+
+test('ladder: the lesson corrected asks nothing, changed again and wrong in another text asks again, and deleted asks nothing', (t) => {
+  const w = ladderWorld(t);
+  const file = w.put(SECOND, cueLesson('k'));
+  const lines = edited(file);
+  refused(w.stop(lines), [ladderLine(w.co)], 'wrong');
+  w.put(SECOND, cueLesson('k', 'script: tools/x.mjs'));
+  silent(w.stop(lines));
+  // The same text again, with CRLF: the same cause.
+  w.put(SECOND, cueLesson('k').replaceAll('\n', '\r\n'));
+  silent(w.stop(lines));
+  w.put(SECOND, cueLesson('k', 'later'));
+  refused(w.stop(lines), [ladderLine(w.co, BAD_STEP)], 'another text');
+  fs.rmSync(file);
+  silent(w.stop(lines));
+  assert.deepEqual(w.made(), [cueLesson('k'), cueLesson('k', 'later')].map((text) => `deny lesson-ladder ${ALPHA} ${unit(SECOND_NAME, text)}`));
+
+  // Corrected or deleted before the first Stop.
+  for (const change of [(it) => it.put(SECOND, cueLesson('k', 'none: it is gone')), (it) => fs.rmSync(path.join(it.co, SECOND))]) {
+    const clean = ladderWorld(t);
+    const written = edited(clean.put(SECOND, cueLesson('k')));
+    change(clean);
+    nothing(clean, clean.stop(written), String(change));
+  }
+});
+
+test('ladder: a library that cannot be read is one line and no refusal', (t) => {
+  const FAILED = 'task-close-check: session rule lesson-ladder failed: ';
+  const written = () => {
+    const w = ladderWorld(t);
+    return { ...w, file: w.put(SECOND, cueLesson('k')) };
+  };
+  const oneLine = (w, r, part, label) => {
+    ran(r);
+    const [only, ...others] = stderrLines(r);
+    assert.deepEqual(others, [], label);
+    assert.ok(only?.startsWith(FAILED) && only.includes(part), `${label}: ${r.stderr}`);
+    assert.deepEqual(w.decisions().filter((d) => d.rule === 'lesson-ladder'), [], label);
+  };
+  // A folder with the name of a lesson cannot be read as one. The other rules are still asked.
+  const held = written();
+  fs.mkdirSync(path.join(held.co, 'lessons', '2026-01-03-held.md'));
+  oneLine(held, held.stop([over(1), ...edited(held.file)]), 'EISDIR', 'a file of the library');
+  assert.deepEqual(held.made(), [`would-deny handoff ${ALPHA} context ${when(1)}`]);
+
+  const broken = (call, end) => `const real = fs.${call};
+fs.${call} = (file, ...rest) => { if (String(file).endsWith(${JSON.stringify(end)})) throw Object.assign(new Error('EACCES: ${call} held'), { code: 'EACCES' }); return real(file, ...rest); };`;
+  for (const [call, end] of [['readdirSync', 'lessons'], ['readFileSync', '2026-01-01-first.md'], ['statSync', SECOND_NAME]]) {
+    const w = written();
+    oneLine(w, w.stop(edited(w.file), { preload: w.preload(broken(call, end)) }), `EACCES: ${call} held`, call);
+  }
+
+  // A checkout that cannot be read leaves the others asked.
+  const two = written();
+  const other = two.checkout('other');
+  fs.mkdirSync(path.join(other, 'lessons', '2026-01-03-held.md'));
+  const r = two.stop([...edited(two.put(SECOND, cueLesson('k'), other)), ...edited(two.file)]);
+  assert.equal(r.status, 2, r.stderr);
+  const [first, ...rest] = stderrLines(r);
+  assert.ok(first.startsWith(FAILED) && first.includes('EISDIR'), r.stderr);
+  assert.deepEqual(rest, [ladderLine(two.co)], r.stderr);
+
+  // Without the module that reads what a shell command wrote, only such a command cannot be judged.
+  const bare = path.join(scratch, 'bare-ladder');
+  for (const folder of ['hooks', 'tools']) fs.cpSync(path.join(repo, folder), path.join(bare, folder), { recursive: true, filter: (from) => kept(from) && path.basename(from) !== 'close-rules.mjs' });
+  const script = path.join(bare, 'hooks', 'task-close-check', 'task-close-check.mjs');
+  const without = written();
+  oneLine(without, without.stop(committed(without.co, { command: `echo x >> ${SECOND}` }), { script }), 'close-rules', 'no module');
+  refused(without.stop(edited(without.file), { script }), [ladderLine(without.co)], 'an edit tool');
+});

@@ -43,6 +43,12 @@
 // only a shell knows, or one inside WSL, is left out. Its proof is a decision of tools/skill-eval for that text of the skill.
 // The line names the tool of the checkout that holds the commit, else that of KAIZEN_ROOT: a tool hashes its own checkout.
 // A skill whose checkout has no cases for it is only told.
+// The rule lesson-ladder is due when this session wrote a lesson of the library of a Kaizen checkout, a folder that holds
+// CORE.md, lessons/ and checks/check-lessons.mjs: an edit tool with that path, or a shell command that names it, whose file
+// changed at the time of the call or later, with 2 seconds to its side, as a command that only reads one must not hold a
+// session. A relative path is read from the folder of its transcript entry, after the moves of the command; one that starts
+// with a variable is not resolved. Its proof is that the ladder of that library, as it is on disk, has no problem for that
+// file; the problems of other files are not told.
 //
 // node session-rules.mjs --modes <guard home>...   the mode of each rule in each home
 import fs from 'node:fs';
@@ -51,6 +57,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardHome, hookRules, loadConfig, logDecision, withState } from '../lib/guard-core.mjs';
 import { errorText, shellWord } from '../../tools/compliance/compliance.mjs';
+import { ladder, LESSON_FILE } from '../../tools/compliance/lesson-file.mjs';
 import { gitArgs, parse } from '../lib/shell-parse.mjs';
 import { git, repoOf } from '../lib/written-repos.mjs';
 import { costText, decision, hasCases, textHash } from '../../tools/skill-eval/skill-eval.mjs';
@@ -87,6 +94,10 @@ const GIT_PROGRAM = /(?:^|[\\/])git(?:\.exe)?$/i;
 const CLOCKS = 2000;
 const NO_RESULT = 10 * 60_000;
 const SKILL_TEXTS = ':(top,glob)skills/*/SKILL.md';
+// A file whose name starts with a date, as the lessons of a library do, and where a word of a command may be cut, so that a
+// path inside a script is read too. The name is bounded and the word cut, so that a long one costs no more than its length.
+const DATED = /\d{4}-\d{2}-\d{2}-[^\\/\r\n]{0,250}\.md/i;
+const CUTS = /[\s'"`=<>|;&(),[\]]+/;
 // Names are compared with one kind of slash and without regard to letter case.
 const slashed = (text) => text.replace(/[\\/]+/g, '/').toLowerCase();
 // Whether a command holds that name whole: not as the start of a longer file name, nor after a folder whose name only ends
@@ -347,7 +358,106 @@ function* changedSkills(calls) {
   if (failure) throw failure;
 }
 
+// The commands of a shell line, each with the folder the shell is in there, as far as the text says, with the moves read as
+// commitFolders reads them.
+function* placed(command, tool, cwd) {
+  let main = cwd;
+  let inner;
+  for (const c of parse(command, shellOf(tool)).commands) {
+    if (!c.sub) inner = undefined;
+    else inner ??= { at: main };
+    const here = inner ?? { at: main };
+    const name = c.name.replace(/^[({@]+/, '');
+    if (MOVES.has(name)) {
+      here.at = movedTo(here.at, name, c);
+      if (!inner) main = here.at;
+      continue;
+    }
+    yield { c, folder: here.at };
+  }
+}
+
+// What of a command may name a markdown file: each word of it, a redirect, a value it sets and a heredoc, and each part of
+// one of them.
+function namedPaths({ argv, redirects, env, heredocs }) {
+  const words = [...argv, ...redirects.map(({ target }) => target), ...Object.values(env), ...heredocs];
+  return words.flatMap((word) => [word.replace(/^-[\w-]*[:=]/, ''), ...word.split(CUTS)]).filter((named) => /\.md$/i.test(named));
+}
+
+// The paths one call may have written: that of an edit tool, or those a shell command names. A word that starts with a
+// variable is not resolved.
+function writtenPaths({ edit, written, tool, cwd }) {
+  if (edit) return [folderFrom(cwd, written, true)];
+  const paths = new Set();
+  for (const { c, folder } of placed(writingText(written, tool), tool, cwd)) {
+    for (const named of namedPaths(c)) if (!/^[$%`]/.test(named)) paths.add(folderFrom(folder, named, true));
+  }
+  return [...paths];
+}
+
+// The checkout of Kaizen whose library that path is a lesson of; undefined for any other path.
+function libraryOf(file) {
+  const folder = path.dirname(file);
+  if (path.basename(folder).toLowerCase() !== 'lessons' || !LESSON_FILE.test(path.basename(file))) return undefined;
+  const top = path.dirname(folder);
+  return ['CORE.md', 'checks/check-lessons.mjs'].every((name) => fs.existsSync(path.join(top, name))) ? top : undefined;
+}
+
+// The lessons that the calls wrote, each with what the ladder of its library, as it is on disk, finds on it. A checkout that
+// cannot be read leaves the others, and its failure is thrown after them.
+function* writtenLessons(calls) {
+  const checkouts = new Map(); // checkout -> the names written there, as the paths have them
+  let failure;
+  const tried = (use) => {
+    try {
+      return use();
+    } catch (err) {
+      failure ??= err;
+    }
+  };
+  for (const call of calls) {
+    for (const file of tried(() => writtenPaths(call)) ?? []) {
+      const top = file && libraryOf(file);
+      // A file that is gone has no time. A shell command may only read the one it names, so it counts when the file changed.
+      if (!top || !tried(() => changedAt(file) > (call.edit ? 0 : call.at - CLOCKS))) continue;
+      checkouts.set(top, (checkouts.get(top) ?? new Set()).add(path.basename(file)));
+    }
+  }
+  for (const [top, names] of checkouts) {
+    yield* tried(() => {
+      const folder = path.join(top, 'lessons');
+      const files = fs.readdirSync(folder).filter((name) => LESSON_FILE.test(name)).map((name) => {
+        const bytes = fs.readFileSync(path.join(folder, name));
+        return { name, bytes, text: bytes.toString('utf8') };
+      });
+      const { problems } = ladder(files);
+      // On a file system that ignores letter case a path may write the name another way.
+      return [...names].map((written) => files.find((f) => f.name === written) ?? files.find((f) => f.name.toLowerCase() === written.toLowerCase()))
+        .filter(Boolean)
+        .map(({ name, bytes }) => ({ root: top, name, sha256: textHash(bytes), problem: problems.get(name) }));
+    }) ?? [];
+  }
+  if (failure) throw failure;
+}
+
 export const RULES = [{
+  name: 'lesson-ladder',
+  serves: 'F04',
+  // One cause for each lesson, its text and item. No library is read when no call names a lesson.
+  *due({ items, lessons }) {
+    if (!lessons?.size) return;
+    for (const lesson of writtenLessons(lessons.values())) {
+      for (const { dir } of items) yield { item: dir, key: `${lesson.name} ${lesson.sha256.slice(0, 12)}`, ...lesson };
+    }
+  },
+  missing: ({ name, problem }) => (problem ? `${shellWord(`lessons/${name}`)} ${problem}` : null),
+  command: ({ root }) => {
+    const checkout = root.split(path.sep).join('/');
+    const check = `node ${word(`${checkout}/checks/check-lessons.mjs`)}`;
+    const at = `--kaizen-root ${word(checkout)}`;
+    return `see the keys in use with ${check} --keys ${at}, correct the lesson, then run ${check} --library ${at}`;
+  },
+}, {
   name: 'handoff',
   serves: 'F61',
   // The context first: a usage file that cannot be read takes nothing from it.
@@ -447,6 +557,25 @@ function readWrites(seen, entry) {
     if (typeof written !== 'string' || !HANDOFFS.test(written)) continue;
     const at = Date.parse(entry.timestamp);
     (seen.writes ??= new Map()).set(item.id, edit ? { at, file: slashed(written) } : { at, text: slashed(writingText(written, item.name)) });
+  }
+}
+
+// The calls of one entry that may have written a lesson of a library, by their id: those whose path or command names lessons
+// and a dated file. One that failed is dropped.
+function readLessons(seen, entry) {
+  const content = entry?.message?.content;
+  if (!Array.isArray(content)) return;
+  for (const item of content) {
+    if (item?.type === 'tool_result' && item.is_error) seen.lessons?.delete(item.tool_use_id);
+    if (item?.type !== 'tool_use') continue;
+    const edit = EDIT_TOOLS.includes(item.name);
+    const written = edit ? item.input?.file_path ?? item.input?.notebook_path : SHELL_TOOLS.includes(item.name) ? item.input?.command : undefined;
+    if (typeof written !== 'string' || !/lessons/i.test(written) || !DATED.test(written)) continue;
+    // A shell command is judged by the time of its call.
+    const at = isTime(entry.timestamp) ? Date.parse(entry.timestamp) : undefined;
+    if (!edit && at === undefined) continue;
+    const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
+    (seen.lessons ??= new Map()).set(item.id, { edit, written, tool: item.name, cwd, at });
   }
 }
 
@@ -555,6 +684,7 @@ function readEntry(seen, entry) {
   readWrites(seen, entry);
   readMemory(seen, entry);
   readCommits(seen, entry);
+  readLessons(seen, entry);
 }
 
 // The collector of one Stop: entry(entry, line) for each entry of the transcript, with its line number, then facts(found) with
