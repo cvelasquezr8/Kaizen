@@ -215,3 +215,17 @@ test('history: the text column shows n/a', (t) => {
   assert.match(r.stdout, /^\| item \| task \| type \| instructions \| activeMs /m);
   assert.match(r.stdout, /^\| 100 - A \| T1 \| tool \| n\/a \| n\/a \| n\/a \| 0 \| /m);
 });
+
+test('history: a missing items-resolved is empty, one that cannot be listed ends the command and is named', (t) => {
+  const root = scratch(t);
+  addTask(folder(root, '100 - A'), 'T1', 'tool');
+  const missing = cli(t, ['--json', '--root', root]);
+  assert.equal(missing.status, 0, missing.stderr);
+  // A plain file in the place of the folder cannot be listed on any system.
+  const resolved = path.join(root, 'items-resolved');
+  fs.writeFileSync(resolved, '');
+  const r = cli(t, ['--json', '--root', root]);
+  assert.equal(r.status, 1);
+  assert.ok(r.stderr.includes(resolved), r.stderr);
+  assert.equal(r.stdout, '');
+});

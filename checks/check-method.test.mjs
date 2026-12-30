@@ -293,6 +293,20 @@ test('size: each split file stays at or under 8,192 bytes', () => {
   }
 });
 
+// The rule of the suite turn is written in two files with one sentence that both keep.
+function needsSuiteSentence(file) {
+  const sentence = 'A full suite takes its turn by itself: start it and it waits.';
+  const ok = run(root());
+  assert.equal(ok.code, 0, ok.out);
+  assert.match(ok.out, new RegExp(`^PASS ${esc(file)} \\| decision phrases present$`, 'm'));
+  const r = run(root((d) => edit(d, file, (t) => t.replaceAll(sentence, 'x'))));
+  failsOnly(r, `FAIL ${file} | decision phrases present | ${sentence}`);
+}
+
+test('suite turn text: lifecycle.md without the sentence fails', () => needsSuiteSentence('skills/hub-worker/lifecycle.md'));
+
+test('suite turn text: runtime.md without the sentence fails', () => needsSuiteSentence('method/runtime.md'));
+
 test('the session row of the metrics rules cites the file that says where a transcript lives', () => {
   const row = fs.readFileSync(`${REPO}/method/execution.md`, 'utf8').split(/\r?\n/).find((l) => l.startsWith('- Record a `session` row'));
   const cited = row.match(/the transcript file name without `\.jsonl`, `(method\/[a-z-]+\.md)`/)[1];
