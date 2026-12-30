@@ -4426,3 +4426,20 @@ test('own item: the id of a sealed finding is shown by the rule for a report val
   assert.equal(r.status, 2, r.stderr);
   assert.ok(gateOnly(r).includes(refusedLine('T1', `the ledger already holds audit rows for round 1 without finding '${id.slice(0, 40)}'`)), r.stderr);
 });
+
+test('main thread: with no lane reader the close hook says so in one line and goes on', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-close-check-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const here = path.dirname(script);
+  fs.cpSync(path.join(here, '..'), path.join(tmp, 'hooks'), { recursive: true });
+  fs.cpSync(path.join(here, '..', '..', 'tools'), path.join(tmp, 'tools'), { recursive: true });
+  fs.rmSync(path.join(tmp, 'hooks', 'lib', 'lane.mjs'));
+  const file = path.join(tmp, 'transcript.jsonl');
+  fs.writeFileSync(file, [LANE, commitLine(), textLine('Done.')].join('\n') + '\n');
+  const env = { ...process.env, KAIZEN_GUARD_HOME: path.join(tmp, 'home'), KAIZEN_COMPLIANCE: 'enforce' };
+  delete env.KAIZEN_ITEMS_ROOT;
+  const r = spawnSync(process.execPath, [path.join(tmp, 'hooks', 'task-close-check', 'task-close-check.mjs')], { input: JSON.stringify({ hook_event_name: 'Stop', transcript_path: file, cwd: tmp }), encoding: 'utf8', env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(lines(r).filter((l) => l.startsWith('task-close-check: cannot load the lane reader: ')).length, 1, r.stderr);
+  assert.equal(lines(r).length, 1, r.stderr);
+});

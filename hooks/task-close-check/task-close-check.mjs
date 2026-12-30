@@ -133,7 +133,7 @@ const malformed = [];
 let transcriptError;
 // Lane, commit and text events of the transcript, for the closing record of a Change: the latest lane named, whether a commit
 // followed it, and the assistant texts written after that last commit.
-const LANE_LINE = /\bKaizen: (Answer|Change|Item)\b/g;
+const { lastLane } = await import('../lib/lane.mjs').catch((e) => { console.error(`task-close-check: cannot load the lane reader: ${e.message.replace(/\s+/g, ' ')}`); return { lastLane: () => null }; });
 const GIT_COMMIT = /(^|[\s;&|(])git\s+(-C\s+("[^"]*"|'[^']*'|\S+)\s+)?commit(\s|$)/;
 let lane = null;
 let committed = false;
@@ -163,7 +163,8 @@ try {
     for (const item of content) {
       if (item?.type === 'text' && entry.type === 'assistant' && typeof item.text === 'string') {
         // The last lane line of a text sets the lane; a new lane forgets the commits made before it.
-        if (item.text.includes('Kaizen: ')) for (const m of item.text.matchAll(LANE_LINE)) { lane = m[1]; committed = false; textsAfterCommit = []; }
+        const named = lastLane(item.text);
+        if (named) { lane = named; committed = false; textsAfterCommit = []; }
         if (committed) textsAfterCommit.push(item.text);
         continue;
       }

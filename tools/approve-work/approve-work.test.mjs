@@ -22,7 +22,7 @@ const fresh = (name) => { const d = fwd(path.join(root, `${name}${++made}`)); fs
 // The host session must not leak its own profile or role into the processes under test.
 const cleanEnv = (extra = {}) => {
   const env = { ...process.env };
-  for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR', 'KAIZEN_GUARD_HOME', 'KAIZEN_GUARD_TEST', 'KAIZEN_GUARD_WSL']) delete env[k];
+  for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR', 'KAIZEN_GUARD_HOME', 'KAIZEN_GUARD_TEST', 'KAIZEN_GUARD_WSL', 'KAIZEN_ITEMS_ROOT', 'KAIZEN_JUDGE_HOME']) delete env[k];
   return { ...env, ...extra };
 };
 
@@ -53,9 +53,9 @@ const seed = (home, content) => {
 };
 
 const result = (r) => ({ status: r.status, out: r.stdout, err: r.stderr });
-const run = (home, args, env = {}) => result(spawnSync(process.execPath, [tool, ...args], { encoding: 'utf8', env: cleanEnv({ KAIZEN_GUARD_HOME: home, ...env }) }));
+const run = (home, args, env = {}) => result(spawnSync(process.execPath, [tool, ...args], { encoding: 'utf8', cwd: root, env: cleanEnv({ KAIZEN_GUARD_HOME: home, ...env }) }));
 const runAsync = (home, args, env = {}) => new Promise((resolve) => {
-  const p = spawn(process.execPath, [tool, ...args], { env: cleanEnv({ KAIZEN_GUARD_HOME: home, ...env }) });
+  const p = spawn(process.execPath, [tool, ...args], { cwd: root, env: cleanEnv({ KAIZEN_GUARD_HOME: home, ...env }) });
   let out = '';
   let err = '';
   p.stdout.on('data', (d) => { out += d; });
@@ -593,4 +593,595 @@ test('after the audit: the tool started through a link runs its command', () => 
   } finally {
     fs.unlinkSync(link);
   }
+});
+
+// ---- the approval record: what was approved, kept beside the plan ---------------------------------------------------
+const lint = fileURLToPath(new URL('../plan-lint/plan-lint.mjs', import.meta.url));
+const ESTIMATE_LINE = 'Estimate: active 10m-20m, wall 30m-40m, 0-100 tokens, $0.00-$1.00 (n=6)';
+// A task row of the plan below; `spec` and `risk` keep the plan clean for the gate.
+const task = (id, { state = 'pending', detail = 'S1; depends on none; est 30 min; risk high', files = `code/${id.split(' ')[0]}.mjs` } = {}) =>
+  `| ${id} | ${state} | \`node --test a.test.mjs\` | \`# fail 0\` | ${files} | ${detail} | 2026-12-15 |`;
+// A plan the gate passes: its evidence cites a file of the approved repository and one of the Kaizen folder.
+const planText = (rows = [task('T1 Alpha')]) => [
+  '# Plan', '', 'Depends on: none', 'Production code: no', 'Shell: Git Bash', ESTIMATE_LINE, '',
+  '## Evidence',
+  '- E1 VERIFIED (this machine, 2026-12-15): the helper holds the rule (`code/in-repo.mjs:1`, `kit/in-root.mjs:1`).', '',
+  '## Specs', '- S1 Rule one. Validator: T1. Boundary: edge case. Negative: bad input fails.', '',
+  '## Tasks', '',
+  '| Task | State | Validator | Expected | Files | Detail | Updated |',
+  '| --- | --- | --- | --- | --- | --- | --- |',
+  ...rows, '',
+  '## Final review',
+  '| Task | State | Validator | Expected | Detail | Updated |',
+  '| --- | --- | --- | --- | --- | --- |',
+  '| A1 Audit | pending | `node check.mjs` | `AUDIT OK` | est 20 min | 2026-12-15 |', '',
+  '## Risks',
+  '- R1 Misclassification: a good plan is flagged. Answer: one case per rule.',
+  '- R2 Incomplete enforcement: the gate can be skipped. Answer: the method makes it a step.',
+  '- R3 Rollback (T1, T2, T3): a bad change ships. Answer: revert it. Rollback: git revert. Installed state: none.', '',
+  '## Log', '- L1 2026-12-15 start.', '',
+].join('\n');
+
+// A repository on a feature branch and a Kaizen folder of this test, each with the file the evidence cites.
+function recordWorld() {
+  const repo = mkRepo('feat/x');
+  const kit = fresh('kit');
+  for (const file of [`${repo}/code/in-repo.mjs`, `${kit}/kit/in-root.mjs`]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'export {};\n');
+  }
+  const home = fresh('home');
+  const env = cleanEnv({ KAIZEN_GUARD_HOME: home, KAIZEN_ROOT: kit });
+  const runIn = (script, args, cwd) => result(spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env, cwd }));
+  const planAt = (text, name = 'PLAN.md', dir = fresh('item')) => { fs.writeFileSync(`${dir}/${name}`, text); return `${dir}/${name}`; };
+  return {
+    repo, kit, home, planAt,
+    approve: (plan, { quote = 'go ahead', cwd = root, on = repo } = {}) => runIn(tool, ['add', '--repo', on, '--plan', plan, '--quote', quote], cwd),
+    records: (args = [], cwd = root) => runIn(tool, ['list', '--records', ...args], cwd),
+    lint: (args) => runIn(lint, args, root),
+  };
+}
+const recordOf = (plan) => `${plan.replace(/\.md$/, '')}.approval.json`;
+const readRecord = (plan) => JSON.parse(fs.readFileSync(recordOf(plan), 'utf8'));
+const written = (dir) => fs.readdirSync(dir).filter((n) => n.endsWith('.approval.json'));
+const digestSaid = (w, plan) => w.lint(['--digest', plan]).out.trim();
+
+test('approval record: add writes beside the plan its digest, the words, the gate answer, the estimate and the waves', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText().replace(ESTIMATE_LINE, `<!--\nEstimate: an older one\n-->\n${ESTIMATE_LINE}`));
+  // The plan is given relative to the folder the command runs in.
+  const r = w.approve('PLAN.md', { cwd: path.dirname(plan) });
+  ok(r);
+  assert.equal(r.err, '');
+  const [e] = entries(w.home);
+  assert.equal(e.plan, plan);
+  assert.deepEqual(r.out.split('\n'), [`APPROVED feat/x in ${e.repo} until ${e.until}`, `record: ${recordOf(plan)}`, '']);
+  assert.deepEqual(readRecord(plan), {
+    plan, digest: digestSaid(w, plan), approved: e.added, quote: 'go ahead',
+    gate: { status: 'PASS', findings: [] },
+    estimate: { line: ESTIMATE_LINE, minutes: 50 },
+    waves: null,
+  });
+  // Twelve rows with no estimate: the gate says what the command says, the record keeps its first ten lines.
+  const rows = Array.from({ length: 12 }, (_, i) => task(`T${i + 1} Row`, { state: 'done', detail: 'S1; depends on none; risk high' }));
+  const bad = w.planAt(planText(rows).replace(`${ESTIMATE_LINE}\n`, '').replace('## Specs', `${ESTIMATE_LINE}\n\n## Specs`));
+  ok(w.approve(bad));
+  const command = w.lint(['--gate', '--repo', entries(w.home)[0].repo, '--repo', w.kit, bad]);
+  const lines = command.out.split('\n').filter((l) => l.startsWith(`${bad}:`) && /^:\d+: /.test(l.slice(bad.length)));
+  assert.ok(command.status === 1 && lines.length > 10, command.out);
+  assert.deepEqual(readRecord(bad).gate, { status: 'FAIL', findings: lines.slice(0, 10) });
+  assert.ok(!lines.some((l) => l.includes('bad-locator')), 'both repositories are searched');
+  assert.deepEqual(readRecord(bad).estimate, { line: null, minutes: null });
+});
+
+test('approval record: a title, and a plan file with no task table, get no record', () => {
+  const w = recordWorld();
+  const dir = fresh('item');
+  const r = w.approve('the board fix', { cwd: dir });
+  ok(r);
+  assert.equal(r.err, '');
+  assert.deepEqual(r.out.split('\n').length, 2, r.out);
+  assert.equal(entries(w.home)[0].plan, 'the board fix');
+  assert.deepEqual(written(dir), []);
+  const note = w.planAt('# Note\n\n## Tasks\n\n- fix it\n', 'NOTE.md', dir);
+  const none = w.approve(note);
+  oneLine(none, 0, /NOTE\.md has no task table/);
+  assert.equal(none.out.split('\n').length, 2, none.out);
+  assert.equal(entries(w.home)[0].plan, note);
+  assert.deepEqual(written(dir), []);
+});
+
+test('approval record: a value that ends in .md and is no file is said in one line and taken as a title', () => {
+  const w = recordWorld();
+  const dir = fresh('item');
+  const r = w.approve('gone/PLAN.md', { cwd: dir });
+  oneLine(r, 0, /gone\/PLAN\.md is no file/);
+  assert.match(r.out, /^APPROVED feat\/x in .+\n$/);
+  assert.equal(entries(w.home)[0].plan, 'gone/PLAN.md');
+  assert.deepEqual(written(dir), []);
+});
+
+test('approval record: a part that throws is recorded as could not run, and the other parts are written', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText([task('T1 Alpha'), task('T2 Beta', { detail: 'S1; depends on the audit; est 10 min; risk normal' })]));
+  const r = w.approve(plan);
+  ok(r);
+  assert.equal(r.err, '');
+  const record = readRecord(plan);
+  assert.deepEqual(Object.keys(record.waves), ['error']);
+  assert.match(record.waves.error, /^could not run: T2: cannot read the dependencies in [^\n]+$/);
+  assert.equal(record.gate.status, 'PASS');
+  assert.deepEqual(record.estimate, { line: ESTIMATE_LINE, minutes: 60 });
+});
+
+test('approval record: a record that cannot be written is said in one line and the entry is still written', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  fs.mkdirSync(recordOf(plan)); // a folder stands where the record goes
+  const r = w.approve(plan);
+  oneLine(r, 0, /the record of the plan cannot be written: /);
+  assert.match(r.out, /^APPROVED feat\/x in .+\n$/);
+  assert.equal(entries(w.home)[0].plan, plan);
+  assert.deepEqual(fs.readdirSync(path.dirname(plan)).sort(), ['PLAN.approval.json', 'PLAN.md']);
+});
+
+test('approval record: the waves are kept with two or more open tasks, not with one', () => {
+  const w = recordWorld();
+  const done = [task('T7 Done', { state: 'done' }), task('T8 Gone', { state: 'dropped' })];
+  const waves = (open) => {
+    const plan = w.planAt(planText([...Array.from({ length: open }, (_, i) => task(`T${i + 1} Open`)), ...done]));
+    ok(w.approve(plan));
+    return readRecord(plan).waves;
+  };
+  assert.equal(waves(1), null);
+  for (const open of [2, 3]) {
+    const got = waves(open);
+    assert.deepEqual(got.waves, [Array.from({ length: open }, (_, i) => ({ id: `T${i + 1}`, minutes: 30 }))], `${open} open`);
+    assert.equal(got.totalMinutes, 30 * open);
+  }
+});
+
+test('approval record: the same digest renews the words and the parts and keeps unknown keys; another digest replaces', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  ok(w.approve(plan));
+  const first = readRecord(plan);
+  fs.writeFileSync(recordOf(plan), JSON.stringify({ ...first, note: 'kept' }));
+  // The row is closed and the cited file is gone: the digest is the same, the gate answer is not.
+  fs.writeFileSync(plan, planText([task('T1 Alpha', { state: 'done', detail: 'S1; depends on none; est 30 min; risk high. delivered: 1a2b3c4' })]));
+  fs.rmSync(`${w.repo}/code/in-repo.mjs`);
+  ok(w.approve(plan, { quote: 'and again' }));
+  const again = readRecord(plan);
+  assert.deepEqual([again.digest, again.quote, again.note], [first.digest, 'and again', 'kept']);
+  assert.ok(again.approved > first.approved, `${again.approved} ${first.approved}`);
+  assert.equal(again.approved, entries(w.home)[0].added);
+  assert.equal(again.gate.status, 'FAIL');
+  fs.writeFileSync(plan, planText().replace('Rule one', 'Rule two'));
+  ok(w.approve(plan));
+  const other = readRecord(plan);
+  assert.notEqual(other.digest, first.digest);
+  assert.ok(!('note' in other), JSON.stringify(other));
+});
+
+test('approval record: the entry is written first and is the one of today but for the path', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  seed(w.home, '{');
+  oneLine(w.approve(plan), 1, /approved-work\.json/);
+  assert.ok(!fs.existsSync(recordOf(plan)), 'a refused approval leaves no record');
+  fs.rmSync(listFile(w.home));
+  ok(w.approve('a title'));
+  const [titled] = entries(w.home);
+  ok(w.approve(plan));
+  const list = entries(w.home);
+  assert.equal(list.length, 1);
+  const { plan: kept, added, until, ...rest } = list[0];
+  assert.equal(kept, plan);
+  assert.equal(Date.parse(until) - Date.parse(added), 7 * DAY);
+  assert.deepEqual(rest, { repo: titled.repo, branch: titled.branch, quote: titled.quote });
+});
+
+test('approval record: list --records says approved, changed since, a missing record and why there is nothing to read', () => {
+  const w = recordWorld();
+  const none = (r, line) => { assert.equal(r.status, 1, r.out + r.err); assert.equal(r.out, `${line}\n`); };
+  none(w.records(), 'RECORDS FAIL no live entry names a plan file');
+  const one = w.planAt(planText(), 'ONE.md');
+  const two = w.planAt(planText(), 'TWO.md');
+  const repos = [w.repo, mkWorktree(w.repo, 'feat/two'), mkWorktree(w.repo, 'feat/again'), mkWorktree(w.repo, 'feat/title')];
+  // The same plan approved for two repositories is one line; a title is none.
+  for (const [i, plan] of [one, two, one, 'a title'].entries()) ok(w.approve(plan, { on: repos[i] }));
+  const day = (plan) => readRecord(plan).approved.slice(0, 10);
+  const listed = (args, status, ...lines) => {
+    const r = w.records(args);
+    assert.equal(r.status, status, r.out + r.err);
+    assert.deepEqual(r.out.split('\n').sort(), [...lines, ''].sort());
+    assert.equal(r.out.trimEnd().split('\n').at(-1), lines.at(-1));
+  };
+  listed([], 0, `record ${two}: approved ${day(two)}`, `record ${one}: approved ${day(one)}`, 'RECORDS OK 2');
+  fs.writeFileSync(two, planText().replace('Rule one', 'Rule two'));
+  listed([], 0, `record ${two}: approved ${day(two)}, changed since`, `record ${one}: approved ${day(one)}`, 'RECORDS OK 2');
+  listed([two], 0, `record ${two}: approved ${day(two)}, changed since`, 'RECORDS OK 1');
+  fs.rmSync(recordOf(one));
+  listed([], 1, `record ${two}: approved ${day(two)}, changed since`, `MISSING record of ${one}`, 'RECORDS FAIL 1/2');
+  listed([one], 1, `MISSING record of ${one}`, 'RECORDS FAIL 1/1');
+  none(w.records([`${path.dirname(one)}/OTHER.md`]), `RECORDS FAIL no live entry names ${path.dirname(one)}/OTHER.md`);
+  // An expired entry names nothing.
+  const old = w.planAt(planText(), 'OLD.md');
+  seed(w.home, [...entries(w.home), { repo: `${fwd(root)}/gone`, branch: 'feat/old', plan: old, until: '2000-01-01' }]);
+  none(w.records([old]), `RECORDS FAIL no live entry names ${old}`);
+  // A plan that is gone is not the one approved.
+  fs.rmSync(two);
+  listed([two], 0, `record ${two}: approved ${day(two)}, changed since`, 'RECORDS OK 1');
+  fs.writeFileSync(two, planText().replace('Rule one', 'Rule two'));
+  // A relative plan is read from the current folder.
+  assert.equal(w.records(['TWO.md'], path.dirname(two)).status, 0);
+  for (const args of [['list', two], ['list', '--records', one, two]]) {
+    const r = run(w.home, args);
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.out}${r.err}`);
+    assert.match(r.err, /usage:/);
+  }
+});
+
+// ---- the record never costs an approval, and only what was approved is taken for a record ---------------------------
+// Loaded ahead of the tool: the first time it reaches `target`, it says so in <flags>/stalled and waits for <flags>/resume.
+const stallAt = (name, call, target) => {
+  const loaded = hook(name, `const real = fs.${call};
+const write = fs.writeFileSync;
+let done = false;
+fs.${call} = (file, ...rest) => {
+  if (!done && ${target}.test(String(file))) {
+    done = true;
+    write(process.env.STALL_FLAGS + '/stalled', '');
+    const giveUp = Date.now() + 60000;
+    while (!fs.existsSync(process.env.STALL_FLAGS + '/resume') && Date.now() < giveUp) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  return real(file, ...rest);
+};
+`);
+  return (flags) => ({ ...loaded, STALL_FLAGS: flags });
+};
+// Starts an approval that stops at the given step, and returns once it is there.
+async function stalled(w, stall, plan, more = []) {
+  const flags = fresh('flags');
+  const done = runAsync(w.home, ['add', '--repo', w.repo, '--plan', plan, '--quote', 'the older words', ...more], { ...stall(flags), KAIZEN_ROOT: w.kit });
+  for (let i = 0; i < 1200 && !fs.existsSync(`${flags}/stalled`); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(fs.existsSync(`${flags}/stalled`), 'the approval reached the step');
+  return { resume: () => { fs.writeFileSync(`${flags}/resume`, ''); return done; } };
+}
+const NOT_WRITTEN = /the record of the plan cannot be written: another write holds its lock, try again/;
+
+test('record order: the entry is there while the record is still being written, and a stalled record stops no other approval', async () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  const other = w.planAt(planText());
+  const tree = mkWorktree(w.repo, 'feat/other');
+  const slow = await stalled(w, stallAt('stall-record.mjs', 'writeFileSync', '/approval\\.json\\.\\d+\\.tmp$/'), plan);
+  assert.deepEqual(entries(w.home).map((e) => e.plan), [plan], 'the entry does not wait for the record');
+  const r = w.approve(other, { on: tree });
+  oneLine(r, 0, NOT_WRITTEN);
+  assert.match(r.out, /^APPROVED feat\/other in .+\n$/);
+  assert.deepEqual(entries(w.home).map((e) => e.plan).sort(), [plan, other].sort());
+  ok(await slow.resume());
+  assert.equal(readRecord(plan).quote, 'the older words');
+});
+
+test('record order: two approvals of one plan with crossed writes keep the newer one in the list and in the record', async () => {
+  // The older one stops before its record is taken, and once more before its entry is written.
+  for (const [name, call, target] of [
+    ['stall-plan.mjs', 'readFileSync', '/PLAN\\.md$/'],
+    ['stall-list.mjs', 'openSync', '/approve-work[\\\\/]queue\\.lock$/'],
+  ]) {
+    const w = recordWorld();
+    const plan = w.planAt(planText());
+    const older = await stalled(w, stallAt(name, call, target), plan);
+    ok(w.approve(plan, { quote: 'the newer words' }));
+    ok(await older.resume());
+    assert.deepEqual(entries(w.home).map((e) => e.quote), ['the newer words'], name);
+    assert.equal(readRecord(plan).quote, 'the newer words', name);
+    assert.equal(readRecord(plan).approved, entries(w.home)[0].added, name);
+  }
+});
+
+test('record lock: the list and the record each say that another write holds it, and which was not written', () => {
+  const w = recordWorld();
+  const plan = w.planAt(planText());
+  withLock(path.join(w.home, 'state', 'approve-work-records'), () => {
+    const r = w.approve(plan);
+    oneLine(r, 0, NOT_WRITTEN);
+    assert.match(r.out, /^APPROVED feat\/x in .+\n$/);
+  });
+  assert.ok(!fs.existsSync(recordOf(plan)));
+  withLock(path.join(w.home, 'state', 'approve-work'), () => {
+    oneLine(w.approve(plan), 1, /cannot write the approved-work list: another write holds its lock, try again/);
+  });
+});
+
+test('record check: a file that is no record of the plan is left as it is, and listed as no record', () => {
+  const w = recordWorld();
+  const good = { plan: 'x/PLAN.md', digest: 'a'.repeat(64), approved: '2026-12-01T00:00:00.000Z' };
+  const foreign = {
+    'other keys': '{"mine":1}',
+    'not JSON': 'notes',
+    'a digest alone': '{"digest":"x"}',
+    'a short digest': JSON.stringify({ ...good, digest: 'abc' }),
+    'no readable date': JSON.stringify({ ...good, approved: 'yesterday' }),
+    'the record of another plan': JSON.stringify({ ...good, plan: 'x/PLAN' }),
+  };
+  for (const [what, content] of Object.entries(foreign)) {
+    const plan = w.planAt(planText());
+    fs.writeFileSync(recordOf(plan), content);
+    const r = w.approve(plan);
+    oneLine(r, 0, /PLAN\.approval\.json is no record of this plan, left as it is/);
+    assert.match(r.out, /^APPROVED feat\/x in .+\n$/, what);
+    assert.equal(fs.readFileSync(recordOf(plan), 'utf8'), content, what);
+    assert.equal(entries(w.home)[0].plan, plan, what);
+    const listed = w.records([plan]);
+    assert.deepEqual([listed.status, listed.out], [1, `no record of ${plan}\nRECORDS FAIL 1/1\n`], what);
+  }
+  // A folder that was moved takes its record with it: the name of the plan is what it has to say.
+  const moved = w.planAt(planText());
+  fs.writeFileSync(recordOf(moved), JSON.stringify({ ...good, note: 'kept' }));
+  const r = w.approve(moved);
+  ok(r);
+  assert.equal(r.err, '');
+  assert.equal(readRecord(moved).plan, moved);
+});
+
+test('record gate: a plan approved for two repositories is judged over both', () => {
+  const w = recordWorld();
+  const second = mkRepo('feat/two');
+  fs.mkdirSync(`${second}/more`);
+  fs.writeFileSync(`${second}/more/there.mjs`, 'export {};\n');
+  const plan = w.planAt(planText().replace('`kit/in-root.mjs:1`', '`kit/in-root.mjs:1`, `more/there.mjs:1`'));
+  const gate = (on) => { ok(w.approve(plan, { on })); return readRecord(plan).gate.status; };
+  assert.equal(gate(w.repo), 'FAIL', 'until the other repository is approved');
+  assert.equal(gate(second), 'PASS');
+  assert.equal(gate(w.repo), 'PASS');
+});
+
+test('record list: a plan with no task table has its own line and is not counted', () => {
+  const w = recordWorld();
+  const note = w.planAt('# Note\n\n## Tasks\n\n- fix it\n', 'NOTE.md');
+  ok(w.approve(note));
+  let r = w.records();
+  assert.deepEqual([r.status, r.out], [0, `no task table: ${note}\nRECORDS OK 0\n`]);
+  const plan = w.planAt(planText());
+  ok(w.approve(plan, { on: mkWorktree(w.repo, 'feat/plan') }));
+  r = w.records();
+  assert.equal(r.status, 0, r.out);
+  assert.deepEqual(r.out.split('\n').sort(), ['', 'RECORDS OK 1', `no task table: ${note}`, `record ${plan}: approved ${readRecord(plan).approved.slice(0, 10)}`].sort());
+  // A plan that has its record and lost its table, or is empty now, is not the one approved.
+  for (const now of ['# Plan\n\n## Tasks\n\n- fix it\n', '']) {
+    fs.writeFileSync(plan, now);
+    r = w.records([plan]);
+    assert.deepEqual([r.status, r.out], [0, `record ${plan}: approved ${readRecord(plan).approved.slice(0, 10)}, changed since\nRECORDS OK 1\n`], JSON.stringify(now));
+  }
+});
+
+// ---- how the work is split: a plan with tasks that can run together asks for its mode ----------------------------------
+const QUESTION = 'How should the work be split? T1, T2 can run together. hub-worker (recommended): one sub chat per task; hub-paralelo: sub chats and CLI panes at once; hub-orquestador: CLI panes only; single: this session alone, one task after another. Ask the owner, then add --mode <mode> to the approve-work add command.';
+const NO_MODE = 'F52 no mode for the tasks that can run together';
+// Two tasks that can run together and one that waits for the first.
+const together = (more = 'S1') => planText([task('T1 Alpha'), task('T2 Beta'), task('T3 Gamma', { detail: `${more}; depends on T1; est 30 min; risk high` })]);
+
+// The record world with a scratch items root and judge home, so the plan is a Change.
+function modeWorld() {
+  const w = recordWorld();
+  const env = { KAIZEN_ROOT: w.kit, KAIZEN_ITEMS_ROOT: fresh('items'), KAIZEN_JUDGE_HOME: fresh('judge-home') };
+  return {
+    ...w,
+    approve: (plan, more = [], extra = {}) => run(w.home, ['add', '--repo', w.repo, '--plan', plan, '--quote', 'go ahead', ...more], { ...env, ...extra }),
+    env: { ...env, KAIZEN_GUARD_HOME: w.home },
+    lines: () => {
+      const file = `${w.home}/logs/guards.jsonl`;
+      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+    },
+    guards: (entry) => fs.writeFileSync(`${w.home}/guards.json`, JSON.stringify({ guards: { 'approve-work': entry } })),
+  };
+}
+const printed = (r) => r.out.split('\n').map((l) => l.replace(/^APPROVED .+/, 'APPROVED').replace(/^record: .+/, 'record'));
+
+test('mode: two tasks that can run together and no mode print the question after the other lines and are one line of F52', () => {
+  const w = modeWorld();
+  const plan = w.planAt(together());
+  const r = w.approve(plan);
+  ok(r);
+  assert.equal(r.err, '');
+  assert.deepEqual(printed(r), ['APPROVED', 'record', QUESTION, '']);
+  assert.equal(entries(w.home).length, 1);
+  assert.deepEqual(readRecord(plan).missing, ['mode']);
+  assert.ok(!('mode' in readRecord(plan)));
+  assert.deepEqual(w.lines().map((l) => [l.rule, l.verdict, l.reason]), [['mode', 'would-deny', `${NO_MODE} (PLAN.md ${readRecord(plan).digest.slice(0, 12)})`]]);
+  // Each run asks again; the line of a digest is written once.
+  assert.deepEqual(printed(w.approve(plan)), ['APPROVED', 'record', QUESTION, '']);
+  assert.equal(w.lines().length, 1);
+});
+
+test('mode: a mode given is kept in the record, also when approved again without it, until the plan changes', () => {
+  const w = modeWorld();
+  const plan = w.planAt(together());
+  for (const more of [['--mode', 'hub-paralelo'], []]) {
+    const r = w.approve(plan, more);
+    ok(r);
+    assert.deepEqual(printed(r), ['APPROVED', 'record', ''], JSON.stringify(more));
+    assert.equal(readRecord(plan).mode, 'hub-paralelo', JSON.stringify(more));
+    assert.ok(!('missing' in readRecord(plan)));
+  }
+  assert.deepEqual(w.lines(), []);
+  // A mode given again replaces the one kept.
+  ok(w.approve(plan, ['--mode', 'single']));
+  assert.equal(readRecord(plan).mode, 'single');
+  fs.writeFileSync(plan, together('S2'));
+  const r = w.approve(plan);
+  ok(r);
+  assert.deepEqual(printed(r), ['APPROVED', 'record', QUESTION, '']);
+  assert.ok(!('mode' in readRecord(plan)), 'another digest does not inherit it');
+  assert.equal(w.lines().length, 1);
+  // A record that cannot be read is no mode.
+  fs.writeFileSync(recordOf(plan), 'notes');
+  assert.ok(w.approve(plan).out.includes(QUESTION));
+});
+
+test('mode: a plan with one task at a time prints nothing and leaves no line', () => {
+  const w = modeWorld();
+  const plan = w.planAt(planText([task('T1 Alpha'), task('T2 Beta', { detail: 'S1; depends on T1; est 30 min; risk high' })]));
+  w.guards({ mode: 'log', rules: { mode: 'enforce' } });
+  const r = w.approve(plan);
+  ok(r);
+  assert.equal(r.err, '');
+  assert.deepEqual(printed(r), ['APPROVED', 'record', '']);
+  assert.deepEqual(w.lines(), []);
+  assert.ok(!('missing' in readRecord(plan)));
+});
+
+test('mode: an unknown mode, an empty one and a mode with a title are usage errors and nothing is written', () => {
+  const w = modeWorld();
+  const dir = fresh('item');
+  const plan = w.planAt(together(), 'PLAN.md', dir);
+  for (const [given, more] of [[plan, ['--mode', 'swarm']], [plan, ['--mode=']], [plan, ['--mode', '']], [plan, ['--mode']],
+    ['the board fix', ['--mode', 'single']], [`${dir}/GONE.md`, ['--mode', 'single']], ['the board fix', ['--mode', 'swarm']]]) {
+    const r = w.approve(given, more);
+    assert.equal(r.status, 2, `${given} ${more}: ${r.out}${r.err}`);
+    assert.equal(r.out, '');
+    assert.match(r.err, /--mode[\s\S]*usage:/, `${given} ${more}`);
+  }
+  // The module function has the same rule.
+  const script = `${fresh('use')}/use.mjs`;
+  fs.writeFileSync(script, `import { add } from ${JSON.stringify(pathToFileURL(tool).href)};
+for (const mode of ['swarm', '']) {
+  try { add({ repo: ${JSON.stringify(w.repo)}, plan: ${JSON.stringify(plan)}, quote: 'go', mode }); console.log('added'); } catch (e) { console.log(e.message); }
+}
+`);
+  const used = result(spawnSync(process.execPath, [script], { encoding: 'utf8', env: cleanEnv(w.env) }));
+  assert.equal(used.out, '--mode is one of hub-worker, hub-paralelo, hub-orquestador, single\n'.repeat(2), used.err);
+  assert.ok(!fs.existsSync(listFile(w.home)));
+  assert.deepEqual(written(dir), []);
+  assert.deepEqual(w.lines(), []);
+  git(w.repo, 'checkout', '-q', '-b', 'main');
+  assert.equal(w.approve('the board fix', ['--mode', 'single']).status, 2, 'also on a branch that takes no approval');
+});
+
+test('mode: tasks that run together only in a later wave are asked, and a kept word that is no mode is none', () => {
+  const w = modeWorld();
+  const after = { detail: 'S1; depends on T1; est 30 min; risk high' };
+  const plan = w.planAt(planText([task('T1 Alpha'), task('T2 Beta', after), task('T3 Gamma', after)]));
+  assert.match(w.approve(plan).out, /T2, T3 can run together/);
+  fs.writeFileSync(recordOf(plan), JSON.stringify({ ...readRecord(plan), mode: 'swarm' }));
+  assert.match(w.approve(plan).out, /T2, T3 can run together/);
+  assert.ok(!('mode' in readRecord(plan)));
+  assert.deepEqual(readRecord(plan).missing, ['mode']);
+});
+
+test('mode: an item plan is asked too, with its ids as data, and in enforce the mode kept lets it pass', () => {
+  const w = modeWorld();
+  const dir = `${w.env.KAIZEN_ITEMS_ROOT}/001 - Item`;
+  fs.mkdirSync(dir);
+  const plan = w.planAt(planText([task('T1 Alpha'), task('T2&id Beta', { files: 'code/b.mjs' })]), 'PLAN.md', dir);
+  w.guards({ mode: 'log', rules: { mode: 'enforce' } });
+  const refused = w.approve(plan);
+  assert.equal(refused.status, 1, refused.out);
+  assert.match(refused.err, /T1, .+ can run together/);
+  assert.ok(!refused.err.includes('T1, T2&id can'), refused.err);
+  for (const more of [['--mode', 'single'], []]) ok(w.approve(plan, more));
+  assert.equal(readRecord(plan).mode, 'single');
+});
+
+test('mode: of two approvals of one plan at once, the mode that one of them was given is kept and nothing is missing', async () => {
+  for (const crossed of [false, true]) {
+    const w = modeWorld();
+    const plan = w.planAt(together());
+    const older = await stalled(w, stallAt('stall-plan.mjs', 'readFileSync', '/PLAN\\.md$/'), plan, ['--mode', 'single']);
+    // The newer one, with no mode, ends before the older one goes on, or stops with its rules looked at and no record yet.
+    const newer = crossed ? await stalled(w, stallAt('stall-lock.mjs', 'openSync', '/approve-work-records[\\\\/]queue\\.lock$/'), plan) : w.approve(plan);
+    ok(await older.resume());
+    if (crossed) {
+      const r = await newer.resume();
+      ok(r);
+      assert.deepEqual(printed(r), ['APPROVED', 'record', '']);
+      assert.deepEqual(w.lines(), []);
+    }
+    const record = readRecord(plan);
+    assert.deepEqual([record.mode, record.missing, record.approved], ['single', undefined, entries(w.home)[0].added], `crossed ${crossed}`);
+  }
+  // Both were given one: the newer, ended first, keeps its own.
+  const w = modeWorld();
+  const plan = w.planAt(together());
+  const older = await stalled(w, stallAt('stall-plan.mjs', 'readFileSync', '/PLAN\\.md$/'), plan, ['--mode', 'single']);
+  ok(w.approve(plan, ['--mode', 'hub-worker']));
+  ok(await older.resume());
+  assert.equal(readRecord(plan).mode, 'hub-worker');
+  // The older one read a text that changed since: its mode is not for the newer text.
+  const stale = await stalled(w, stallAt('stall-lock.mjs', 'openSync', '/approve-work-records[\\\\/]queue\\.lock$/'), plan, ['--mode', 'single']);
+  fs.writeFileSync(plan, together('S2'));
+  ok(w.approve(plan));
+  ok(await stale.resume());
+  assert.deepEqual([readRecord(plan).mode, readRecord(plan).missing], [undefined, ['mode']]);
+});
+
+test('mode: in enforce a missing mode refuses with the question, and the skip variable leaves the rule out', () => {
+  const w = modeWorld();
+  const plan = w.planAt(together());
+  w.guards({ mode: 'log', rules: { mode: 'enforce' } });
+  const refused = w.approve(plan);
+  oneLine(refused, 1, /^approve-work: mode \(F52\): no mode for the tasks that can run together \(PLAN\.md [0-9a-f]{12}\)\. /);
+  assert.ok(refused.err.trim().endsWith(QUESTION), refused.err);
+  assert.equal(refused.out, '');
+  assert.ok(!fs.existsSync(listFile(w.home)));
+  assert.ok(!fs.existsSync(recordOf(plan)));
+  assert.deepEqual(w.lines().map((l) => [l.rule, l.verdict]), [['mode', 'deny']]);
+  const skipped = w.approve(plan, [], { KAIZEN_GUARD_TEST: '1', KAIZEN_TEST_SKIP_RULE: 'mode' });
+  ok(skipped);
+  assert.deepEqual(printed(skipped), ['APPROVED', 'record', '']);
+  assert.equal(w.lines().length, 1);
+  // Another rule refuses while this one only records: the question is still asked, once.
+  w.guards({ mode: 'log', rules: { gate: 'enforce' } });
+  const bad = w.planAt(together().replace('`kit/in-root.mjs:1`', '`kit/nowhere.mjs:1`'));
+  const stopped = w.approve(bad);
+  oneLine(stopped, 1, /gate \(F24\)/);
+  assert.equal(stopped.out, `${QUESTION}\n`);
+  // With the mode given the enforced rule is satisfied.
+  w.guards({ mode: 'log', rules: { mode: 'enforce' } });
+  const passed = w.approve(plan, ['--mode', 'hub-worker']);
+  ok(passed);
+  assert.deepEqual(printed(passed), ['APPROVED', 'record', '']);
+});
+
+// ---- the folders of --also -----------------------------------------------------------------------------------------
+
+test('also: what is no folder is one line that names it as given, and with --wsl a Linux path is read by its share path', () => {
+  const w = modeWorld();
+  const plan = w.planAt(planText());
+  for (const dir of ['gone/repo', plan]) {
+    const r = w.approve(plan, ['--also', dir]);
+    oneLine(r, 0, /is no folder/);
+    assert.equal(r.err.trim(), `approve-work: --also ${dir} is no folder: the plan gate does not look in it`);
+    assert.match(r.out, /^APPROVED /);
+  }
+  // While the rules only record, the entry is there before a folder is looked at.
+  fs.rmSync(listFile(w.home));
+  const dies = hook('die-at-also.mjs', "const real = fs.statSync;\nfs.statSync = (f, ...r) => (/also-slow/.test(String(f)) ? process.exit(9) : real(f, ...r));\n");
+  assert.equal(w.approve(plan, ['--also', 'also-slow'], dies).status, 9);
+  assert.equal(entries(w.home).length, 1);
+  // The share of the distro is the temp root here: what is asked about //wsl.localhost/Fake/x is asked about <root>/x.
+  const share = `${fresh('share')}/share.mjs`;
+  fs.writeFileSync(share, `import fs from 'node:fs';
+for (const call of ['statSync', 'readFileSync']) {
+  const real = fs[call];
+  fs[call] = (file, ...rest) => real(typeof file !== 'string' ? file : file.replace(/^[\\\\/]{2}wsl\\.localhost[\\\\/]Fake(?=[\\\\/])/, ${JSON.stringify(fwd(root))}), ...rest);
+}
+`);
+  const extra = { ...WSL_ENV, NODE_OPTIONS: `--import ${pathToFileURL(share).href}` };
+  const linux = fresh('also-there');
+  fs.mkdirSync(`${linux}/more`);
+  fs.writeFileSync(`${linux}/more/there.mjs`, 'export {};\n');
+  const cited = w.planAt(planText().replace('`kit/in-root.mjs:1`', '`kit/in-root.mjs:1`, `more/there.mjs:1`'));
+  const approve = (also) => run(w.home, ['add', '--repo', `/${path.basename(w.repo)}`, '--wsl', 'Fake', '--also', also, '--plan', cited, '--quote', 'go'], { ...w.env, ...extra });
+  const there = () => readRecord(cited).gate.findings.filter((f) => f.includes('more/there.mjs'));
+  const gone = approve('/also-gone');
+  oneLine(gone, 0, /^approve-work: --also \/also-gone is no folder/);
+  assert.equal(there().length, 1, 'not found without its folder');
+  const read = approve(`/${path.basename(linux)}`);
+  ok(read);
+  assert.equal(read.err, '');
+  assert.deepEqual(there(), []);
 });

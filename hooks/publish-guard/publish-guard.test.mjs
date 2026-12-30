@@ -1534,3 +1534,325 @@ test('[local-merge] the git queries share 8 seconds and leave the last 3 of the 
   assert.ok(slow(`${WSL} -C /slow merge a; ${WSL} -C /slow merge b`) < 10000, 'shared cap');
   assert.ok(slow(`${WSL} -C /slow merge a`, { KAIZEN_GUARD_BUDGET_MS: '6000' }) < 5500, 'reserve');
 });
+
+// ---- suite: a push that takes code to main asks for the green result of the whole suite for that commit ----
+let suiteN = 0;
+const gitSays = (dir, ...args) => {
+  const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, XDG_CONFIG_HOME: emptyHome } });
+  assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.trim();
+};
+// A repository on `branch` whose main is one commit ahead of origin/main with `change`; `suite: false` leaves the suite runner out.
+function suiteRepo({ suite = true, branch = 'main', change = 'app.mjs' } = {}) {
+  const id = `r${++suiteN}`;
+  const dir = path.join(root, 'suite', id);
+  fs.mkdirSync(path.join(dir, 'tools', 'suite'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'docs'));
+  gitSays(dir, 'init', '-q', '-b', 'main');
+  gitSays(dir, 'config', 'user.name', 't');
+  gitSays(dir, 'config', 'user.email', 't@example.invalid');
+  fs.writeFileSync(path.join(dir, 'docs', 'a.md'), 'a\n');
+  fs.writeFileSync(path.join(dir, 'base.mjs'), 'export const base = 1;\n');
+  if (suite) fs.writeFileSync(path.join(dir, 'tools', 'suite', 'suite.mjs'), '// suite\n');
+  const commit = (message) => { gitSays(dir, 'add', '-A'); gitSays(dir, 'commit', '-qm', message); return gitSays(dir, 'rev-parse', 'HEAD'); };
+  commit(`base ${id}`);
+  gitSays(dir, 'remote', 'add', 'origin', KZ_URL);
+  gitSays(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  if (change) fs.writeFileSync(path.join(dir, change), 'change\n');
+  const head = change ? commit(`change ${id}`) : gitSays(dir, 'rev-parse', 'HEAD');
+  gitSays(dir, 'branch', 'feat');
+  if (branch !== 'main') gitSays(dir, 'checkout', '-q', '-b', branch);
+  return { dir: `${treeDir}/suite/${id}`, real: dir, head, commit };
+}
+const newHome = (guards) => {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  if (guards) fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'publish-guard': guards }, allow: [] }));
+  return home;
+};
+const greenResult = (commit, over = {}) => ({ commit, ended: '2026-01-01T00:00:00.000Z', seconds: 1, files: 1, checks: { ok: 1, warn: 0, fail: 0 }, fail: [], flaky: [], ...over });
+function putResult(home, commit, result = greenResult(commit)) {
+  fs.mkdirSync(path.join(home, 'state', 'suite'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'state', 'suite', `${commit}.json`), typeof result === 'string' ? result : JSON.stringify(result));
+}
+const suiteRows = (r) => r.log.filter((l) => l.rule === 'suite').map((l) => l.verdict);
+// A verdict must not depend on how loaded the machine is: more time for the git reads, unless a test is about the time itself.
+const ROOMY = { KAIZEN_GUARD_TEST: '1', KAIZEN_PUBLISH_SUITE_MS: '11000' };
+const pushTo = (repo, command = 'git push origin main', { realTime = false, env = {}, ...opts } = {}) => {
+  const r = send(command, { cwd: repo.dir, env: { ...(realTime ? {} : ROOMY), ...env }, ...opts });
+  assert.equal(r.status, 0, `${command}: ${r.stderr}`);
+  return r;
+};
+// The cases whose suite rows are not `expected`.
+const suiteOff = (expected, cases, repo) => cases.map((c) => (Array.isArray(c) ? c : [c, {}])).flatMap(([command, opts]) => {
+  const got = suiteRows(pushTo(repo, command, opts));
+  return got.join() === expected.join() ? [] : [`${command} ${JSON.stringify(opts)}: ${got}`];
+});
+
+test('suite result: a push of code to main with no result is recorded once for each session and commit, before the push rule', () => {
+  const repo = suiteRepo();
+  const home = newHome();
+  const first = pushTo(repo, 'git push origin main', { home, session: 'one' });
+  assert.deepEqual([first.stdout, rowsOf(first)], ['', 'suite:would-deny,push:would-deny']);
+  assert.ok(!JSON.stringify(first.log).includes(repo.head) && !JSON.stringify(first.log).includes('/suite/r'), 'no commit and no folder in the log');
+  assert.deepEqual(suiteRows(pushTo(repo, 'git push origin main', { home, session: 'one' })), ['would-deny']);
+  assert.deepEqual(suiteRows(pushTo(repo, 'git push origin main', { home, session: 'two' })), ['would-deny', 'would-deny']);
+  fs.writeFileSync(path.join(repo.real, 'more.mjs'), 'more\n');
+  repo.commit('more');
+  assert.equal(suiteRows(pushTo(repo, 'git push origin main', { home, session: 'one' })).length, 3, 'another commit is another line');
+});
+
+test('suite result: every spelling of a push to main is asked, and a push that goes elsewhere or only deletes is not', () => {
+  const repo = suiteRepo();
+  assert.deepEqual(suiteOff(['would-deny'], [
+    'git push origin main', 'git push origin HEAD:main', 'git push origin main:heads/main', 'git push origin feat:refs/heads/main', 'git push origin +main',
+    'git push', 'git push origin', 'git push -u origin HEAD', 'git push origin feat main', 'git push -o ci.skip origin main', 'git push --tags origin main', 'git push --recurse-submodules on-demand origin main',
+    'git push origin main 2>&1 | tail -5', 'bash -c "git push origin main"', ['& git push origin main', PS], ['git push origin main', { agent: 'worker' }],
+    [`git -C ${repo.dir} push origin main`, { cwd: '@/' }], [`cd ${repo.dir} && git push`, { cwd: '@/' }],
+  ], repo), []);
+  assert.deepEqual(suiteOff([], [
+    'git push origin feat', 'git push origin main:feat', 'git push origin mainline', 'git push origin :main', 'git push --delete origin main', 'git push -d origin main',
+    'git push --dry-run origin main', 'git push -un origin main', 'git push --help', 'git push --tags', 'git push origin tag main', 'git status', 'echo git push origin main',
+  ], repo), []);
+  const other = suiteRepo({ branch: 'topic' });
+  assert.deepEqual(suiteOff([], ['git push', 'git push origin', 'git push origin HEAD', 'git add -A && git commit -m x && git push', 'git pull && git push origin HEAD'], other), []);
+  // a hook input with no folder: nothing says that a push with no refspec goes to main
+  assert.deepEqual(suiteRows(send('git push')), []);
+});
+
+test('suite result: a green result of the commit in the guard home is the proof; a red, damaged or other one is not', () => {
+  const repo = suiteRepo();
+  const asked = (result) => { const home = newHome(); if (result !== undefined) putResult(home, repo.head, result); return suiteRows(pushTo(repo, 'git push origin main', { home })); };
+  assert.deepEqual(asked(greenResult(repo.head)), []);
+  assert.deepEqual(asked(greenResult(repo.head, { flaky: ['a.test.mjs'], checks: { ok: 1, warn: 2, fail: 0 } })), [], 'a flake and a warning are no failure');
+  for (const result of [
+    greenResult(repo.head, { fail: ['a.test.mjs'] }), greenResult(repo.head, { checks: { ok: 1, warn: 0, fail: 1 } }), greenResult('b'.repeat(40)),
+    greenResult(repo.head, { fail: '' }), greenResult(repo.head, { files: 0 }), { commit: repo.head, checks: { fail: 0 }, fail: [] }, { commit: repo.head }, '{', 'null', '',
+  ]) assert.deepEqual(asked(result), ['would-deny'], JSON.stringify(result));
+  const elsewhere = newHome();
+  putResult(elsewhere, 'b'.repeat(40));
+  assert.deepEqual(suiteRows(pushTo(repo, 'git push origin main', { home: elsewhere })), ['would-deny']);
+});
+
+test('suite result: the home of a checkout is read when the guard home has no result of the commit, and its own result wins', () => {
+  const second = path.join(emptyHome, '.claude', 'kaizen'); // the guard of these tests runs with this user home
+  const rows = (repo, own) => { const home = newHome(); if (own) putResult(home, repo.head, own); return suiteRows(pushTo(repo, 'git push origin main', { home })); };
+  const green = suiteRepo();
+  putResult(second, green.head);
+  assert.deepEqual(rows(green), []);
+  assert.deepEqual(rows(green, greenResult(green.head, { fail: ['a.test.mjs'] })), ['would-deny']);
+  assert.deepEqual(rows(green, '{'), ['would-deny'], 'a damaged result of its own is a missing proof');
+  const red = suiteRepo();
+  putResult(second, red.head, greenResult(red.head, { fail: ['a.test.mjs'] }));
+  assert.deepEqual(rows(red), ['would-deny']);
+  assert.deepEqual(rows(red, greenResult(red.head)), []);
+});
+
+test('suite result: a push of docs and config only, of nothing new, or from a repository with no suite is not asked', () => {
+  for (const options of [{ change: 'notes.md' }, { change: 'config.yml' }, { change: null }, { suite: false }]) {
+    assert.deepEqual(suiteRows(pushTo(suiteRepo(options))), [], JSON.stringify(options));
+  }
+  const plain = suiteRepo({ suite: false });
+  assert.deepEqual(suiteOff([], ['git push upstream main', 'git commit -m x && git push origin main', 'git merge feat && git push', 'git checkout feat && git push'], plain), []);
+  // code renamed into a document is still a change of code, and a setting that narrows a diff to a folder narrows nothing here
+  const renamed = suiteRepo({ change: null });
+  fs.renameSync(path.join(renamed.real, 'base.mjs'), path.join(renamed.real, 'base.md'));
+  renamed.commit('rename');
+  assert.deepEqual(suiteRows(pushTo(renamed)), ['would-deny']);
+  const narrow = suiteRepo();
+  gitSays(narrow.real, 'config', 'diff.relative', 'true');
+  assert.deepEqual(suiteRows(pushTo(narrow, 'git push origin main', { cwd: `${narrow.dir}/docs` })), ['would-deny']);
+});
+
+test('suite result: a push whose destination, folder, source or commit cannot be read is one info line', () => {
+  const repo = suiteRepo();
+  assert.deepEqual(suiteOff(['info'], [
+    'git push origin $BRANCH', 'git push origin "$(cat x)":main', 'git push $REMOTE main', 'cd "$d" && git push origin main', 'git -C "$d" push', 'git push origin nosuch:main',
+    'git push upstream main', 'git push https://example.invalid/x.git main', 'git commit -m x && git push origin main', 'git merge feat && git push',
+    'git checkout feat && git push', 'git switch feat && git push origin HEAD:main', 'git push --all', 'git push --mirror origin', "git push origin 'refs/heads/*:refs/heads/*'",
+    'git push origin :', 'git push --repo=origin', 'sudo git push origin main', 'git $sub origin main', 'git -c alias.p=push p origin main',
+    'wsl -d Ubuntu --exec git -C /x push origin main', ['git push @args', PS],
+  ], repo), []);
+  assert.deepEqual(suiteRows(send('git push origin main')), ['info'], 'a hook input with no folder');
+  const r = pushTo(repo, 'git push upstream secret-zz:main');
+  assert.ok(!JSON.stringify(r.log).includes('secret-zz') && !JSON.stringify(r.log).includes('/suite/r'), 'fixed text only');
+});
+
+test('suite result: in enforce it denies first and names the command, and one owner line covers it and not the push', () => {
+  const repo = suiteRepo();
+  const both = { mode: 'enforce', rules: { suite: 'enforce' } };
+  const run = (command, opts = {}) => pushTo(repo, command, { home: newHome(both), ...opts });
+  const denied = run('git push origin main');
+  assert.deepEqual([denied.decision.permissionDecision, rowsOf(denied)], ['deny', 'suite:deny']);
+  assert.match(denied.decision.permissionDecisionReason, /`node tools\/suite\/suite\.mjs --jobs 6`.*kaizen-allow suite: "/);
+  const allowed = run('# kaizen-allow suite: "si, sube sin la suite"\ngit push origin main');
+  assert.deepEqual([allowed.decision.permissionDecision, rowsOf(allowed)], ['deny', 'suite:allow,push:deny']);
+  assert.equal(rowsOf(run('# kaizen-allow push: "si, sube"\ngit push origin main')), 'suite:deny');
+  const worker = run('git push origin main', { agent: 'worker' }).decision.permissionDecisionReason;
+  assert.ok(/orchestrator/.test(worker) && !worker.includes('kaizen-allow'), worker);
+  assert.equal(rowsOf(run('git push origin main', { env: { KAIZEN_ROLE: 'worker' } })), 'worker-role:deny');
+  // the mode of the guard does not reach the rule: it records until its own entry says otherwise
+  assert.equal(rowsOf(pushTo(repo, 'git push origin main', { home: newHome({ mode: 'enforce' }) })), 'suite:would-deny,push:deny');
+  // a rule with an entry of its own does not go before it: the deny would end the line with nothing recorded
+  assert.equal(rowsOf(pushTo(repo, 'git push origin main', { home: newHome({ mode: 'enforce', rules: { push: 'enforce' } }) })), 'suite:would-deny,push:deny');
+  const proven = newHome(both);
+  putResult(proven, repo.head);
+  assert.equal(rowsOf(pushTo(repo, 'git push origin main', { home: proven })), 'push:deny');
+});
+
+test('suite result: the reads share one time', { skip: process.platform !== 'win32' }, () => {
+  const repo = suiteRepo();
+  const dir = path.join(root, 'shared-suite-git');
+  fakeProgram(dir, 'git.exe');
+  const calls = path.join(dir, 'calls.log');
+  const slow = path.join(dir, 'slow.cjs');
+  fs.writeFileSync(slow, `if (/git\\.exe$/i.test(process.execPath)) {\n  const fs = require('node:fs');\n  fs.appendFileSync(${JSON.stringify(calls)}, process.argv.slice(1).join(' ') + '\\n');\n  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.SLOW_MS));\n  fs.writeSync(1, (process.argv.includes('ls-tree') ? '100644 blob ' : '') + 'a'.repeat(40) + '\\n');\n  process.exit(0);\n}\n`);
+  const ask = (command, ms) => {
+    fs.rmSync(calls, { force: true });
+    const r = pushTo(repo, command, { realTime: true, env: { [pathKey]: dir, PATHEXT: '.EXE', NODE_OPTIONS: `--require ${slow.replace(/\\/g, '/')}`, SLOW_MS: String(ms) } });
+    return { rows: rowsOf(r), asked: fs.readFileSync(calls, 'utf8').split('\n').filter((l) => /--verify|ls-tree|--name-only/.test(l)).length };
+  };
+  const shared = ask('git push origin main', 1200);
+  assert.equal(shared.rows, 'suite:info,push:would-deny');
+  assert.ok(shared.asked >= 1 && shared.asked <= 3, `asked ${shared.asked}`);
+  assert.deepEqual(ask('git push origin main:main', 2400), { rows: 'suite:info,push:would-deny', asked: 0 });
+});
+
+test('suite result: an error of the rule is one info line and never blocks the push', () => {
+  const broken = suiteRepo();
+  fs.appendFileSync(path.join(broken.real, '.git', 'config'), '\n[broken\n');
+  const logged = pushTo(broken);
+  assert.deepEqual([logged.stdout, rowsOf(logged)], ['', 'suite:info,push:would-deny']);
+  const repo = suiteRepo();
+  const noGit = pushTo(repo, 'git push origin main', { env: { [pathKey]: noGitDir, PATHEXT: '.EXE;.COM' } });
+  assert.deepEqual([noGit.stdout, rowsOf(noGit)], ['', 'suite:info,push:would-deny']);
+  const enforced = pushTo(broken, 'git push origin main', { home: newHome({ mode: 'enforce', rules: { suite: 'enforce' } }) });
+  assert.equal(rowsOf(enforced), 'suite:info,push:deny', 'no refusal of the core, even with the rule in enforce');
+});
+
+test('suite result: a folder of the push on another host, or a pipe, is never opened by the rule', () => {
+  const repo = suiteRepo();
+  const trace = path.join(root, 'suite-git-trace.log');
+  const env = { GIT_TRACE: trace.replace(/\\/g, '/') };
+  assert.deepEqual(suiteOff(['info'], [
+    ['git -C //host.invalid/share push origin main', { env }], ['git -C //./pipe/kaizen-none push origin main', { env }],
+    ['cd //host.invalid/share && git push origin main', { env }], ['git --git-dir=//host.invalid/share/x push origin main', { env }],
+    // git for Windows reads `/??/` as the prefix of a device path, so `/??/UNC/host/share` is a share too; here it names a local folder
+    ...(process.platform === 'win32' ? [[`git -C '/??/${repo.dir}' push origin main`, { env }]] : []),
+    ['git push origin main', { env, cwd: '//host.invalid/share' }], ['git -C \\\\host.invalid\\share push', { ...PS, env }],
+  ], repo), []);
+  assert.ok(!fs.existsSync(trace), 'no git ran');
+  pushTo(repo, 'git push origin main', { env });
+  assert.ok(fs.existsSync(trace), 'the trace does see the git calls of the rule');
+});
+
+test('suite result: the commit asked is the one the refspec names, not the one checked out', () => {
+  const repo = suiteRepo();
+  gitSays(repo.real, 'checkout', '-q', 'feat');
+  fs.writeFileSync(path.join(repo.real, 'feat.mjs'), 'feat\n');
+  const feat = repo.commit('feat');
+  gitSays(repo.real, 'checkout', '-q', 'main');
+  const rows = (green, command) => { const home = newHome(); putResult(home, green); return suiteRows(pushTo(repo, command, { home })); };
+  assert.deepEqual(rows(repo.head, 'git push origin main'), []);
+  assert.deepEqual(rows(repo.head, 'git push origin feat:main'), ['would-deny']);
+  assert.deepEqual(rows(feat, 'git push origin feat:main'), []);
+  assert.deepEqual(rows(feat, 'git push origin main'), ['would-deny']);
+});
+
+test('suite result: the suite is looked for in the commit pushed', () => {
+  const repo = suiteRepo({ suite: false });
+  gitSays(repo.real, 'checkout', '-q', 'feat');
+  fs.mkdirSync(path.join(repo.real, 'tools', 'suite'), { recursive: true });
+  fs.writeFileSync(path.join(repo.real, 'tools', 'suite', 'suite.mjs'), '// suite\n');
+  repo.commit('suite');
+  assert.deepEqual(suiteRows(pushTo(repo, 'git push origin main')), []);
+  gitSays(repo.real, 'checkout', '-q', 'main');
+  assert.deepEqual(suiteRows(pushTo(repo, 'git push origin feat:main')), ['would-deny']);
+});
+
+test('suite result: the reader of docs and config cannot be loaded', () => {
+  const copy = path.join(root, 'copy');
+  fs.cpSync(path.join(path.dirname(guard), '..'), path.join(copy, 'hooks'), { recursive: true }); // no tools folder beside it
+  const repo = suiteRepo();
+  const home = newHome();
+  const r = spawnSync(process.execPath, [path.join(copy, 'hooks', 'publish-guard', 'publish-guard.mjs')], { input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: 'x', tool_name: 'Bash', tool_input: { command: 'git push origin main' }, cwd: repo.dir }), encoding: 'utf8', env: { ...process.env, HOME: emptyHome, USERPROFILE: emptyHome, KAIZEN_GUARD_HOME: home } });
+  assert.equal(r.status, 0, r.stderr);
+  const log = fs.readFileSync(path.join(home, 'logs', 'guards.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.deepEqual(log.map((l) => `${l.rule}:${l.verdict}`), ['suite:info', 'push:would-deny']);
+  assert.match(log[0].reason, /^the rule itself failed/);
+});
+
+test('suite result: every push, source and reading of a line is asked, and only a move before the push counts', () => {
+  const repo = suiteRepo();
+  gitSays(repo.real, 'branch', 'old', 'HEAD~1');
+  assert.deepEqual(suiteOff(['would-deny'], [
+    'git push origin feat && git push origin main', 'git push origin $X; git push origin main', 'git push origin old:main feat:main',
+    "git tag -m $'it\\'s' v1 && git push origin main", 'git fetch origin && git push origin main', 'git add -A && git push origin main',
+    'git push origin main && git switch feat', 'git push origin main && git commit -m x', 'git checkout feat && git push origin main',
+  ], repo), []);
+  assert.deepEqual(suiteOff(['info'], [
+    'git rebase x && git push origin main', 'git reset --hard x && git push origin main', 'git cherry-pick x && git push origin main',
+    'git revert x && git push', 'git am x && git push', 'git update-ref refs/heads/main x && git push', 'git pull && git push', 'git push --branches origin',
+  ], repo), []);
+});
+
+test('suite result: with no remote named, the configured push remote is asked', () => {
+  const repo = suiteRepo();
+  gitSays(repo.real, 'remote', 'add', 'fork', 'https://example.invalid/fork.git');
+  gitSays(repo.real, 'update-ref', 'refs/remotes/fork/main', 'HEAD');
+  gitSays(repo.real, 'config', 'branch.main.pushRemote', 'fork');
+  assert.deepEqual(suiteRows(pushTo(repo, 'git push')), []);
+});
+
+test('suite result: the reads fetch nothing that a partial clone lacks, and see the commit pushed and not its replacement', () => {
+  const repo = suiteRepo();
+  gitSays(repo.real, 'replace', 'HEAD', 'HEAD~1');
+  assert.deepEqual(suiteRows(pushTo(repo)), ['would-deny']);
+  const ran = path.join(root, 'ssh-ran').replace(/\\/g, '/');
+  for (const [key, value] of [['extensions.partialClone', 'origin'], ['remote.origin.promisor', 'true'], ['remote.origin.url', 'ssh://host.invalid/x.git'], ['core.sshCommand', `echo ran > '${ran}' #`]]) gitSays(repo.real, 'config', key, value);
+  assert.deepEqual(suiteRows(pushTo(repo, `git push origin ${'1'.repeat(40)}:main`)), ['info']);
+  assert.ok(!fs.existsSync(ran), 'no program of the repository ran');
+});
+
+test('suite result: the ordinary ways of naming a folder on a drive are still asked, and a push inside WSL keeps its own words', () => {
+  const repo = suiteRepo();
+  const [parent, name] = [repo.dir.slice(0, repo.dir.lastIndexOf('/')), repo.dir.slice(repo.dir.lastIndexOf('/') + 1)];
+  assert.deepEqual(suiteOff(['would-deny'], [
+    [`git -C ${name} push origin main`, { cwd: parent }], 'git --git-dir=.git push origin main', 'git --git-dir .git --work-tree . push origin main',
+    'GIT_DIR=.git git push origin main', [`GIT_DIR=${name}/.git GIT_WORK_TREE=${name} git push origin main`, { cwd: parent }],
+  ], repo), []);
+  const wsl = pushTo(repo, 'wsl -d Ubuntu --exec git -C /x push origin main').log.find((l) => l.rule === 'suite');
+  assert.deepEqual([wsl.verdict, /inside WSL/.test(wsl.reason)], ['info', true]);
+});
+
+test('suite result: a dry run, a call for help and a delete are silent by every spelling, and more branches than named are one info line', () => {
+  const repo = suiteRepo();
+  assert.deepEqual(suiteOff([], [
+    'git push -n origin main', 'git push -fn origin main', 'git push -h', 'git push --dry origin main', 'git push --del origin main', 'git push --he',
+  ], repo), []);
+  assert.deepEqual(suiteOff(['info'], ['git push --al', 'git push --mir origin', 'git push --b origin'], repo), []);
+  // the value of -o is not read as more letters
+  assert.deepEqual(suiteOff(['would-deny'], ['git push -onodeploy origin main', 'git push -o dnh origin main'], repo), []);
+});
+
+test('suite result: a folder at the path of the suite is no suite', () => {
+  const repo = suiteRepo({ suite: false });
+  fs.mkdirSync(path.join(repo.real, 'tools', 'suite', 'suite.mjs'), { recursive: true });
+  fs.writeFileSync(path.join(repo.real, 'tools', 'suite', 'suite.mjs', 'x.txt'), 'x\n');
+  repo.commit('a folder');
+  assert.deepEqual(suiteRows(pushTo(repo)), []);
+});
+
+test('suite result: a commit whose tree git cannot read is one info line, never silence', () => {
+  const repo = suiteRepo();
+  const tree = gitSays(repo.real, 'rev-parse', 'HEAD:tools');
+  fs.rmSync(path.join(repo.real, '.git', 'objects', tree.slice(0, 2), tree.slice(2)), { force: true });
+  assert.deepEqual(suiteRows(pushTo(repo)), ['info']);
+});
+
+test('suite result: a rule of the guard in enforce by its own entry still leaves the record of the suite', () => {
+  const repo = suiteRepo();
+  for (const [rule, command] of [['push', 'git push origin main'], ['force-push', 'git push -f origin main'], ['unreadable', 'git push origin main; git $sub origin main']]) {
+    const r = pushTo(repo, command, { home: newHome({ mode: 'log', rules: { [rule]: 'enforce' } }) });
+    assert.deepEqual([r.decision.permissionDecision, rowsOf(r)], ['deny', `suite:would-deny,${rule}:deny`], rule);
+  }
+});

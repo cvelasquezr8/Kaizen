@@ -345,7 +345,7 @@ function sensitive(value) {
 }
 
 // Each line without its `<!-- ... -->` comments (a comment can span lines). A marker inside a fence or a code span opens nothing.
-function uncommented(lines, fenced) {
+export function uncommented(lines, fenced) {
   let open = false;
   return lines.map((line, i) => {
     if (fenced[i]) return line;

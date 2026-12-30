@@ -1,5 +1,6 @@
 {
   "close-check": ["lesson-file", "lesson-probe", "tdd-row", "board-start", "memory-search", "docs-pair"],
   "worker-report": [],
-  "session-check": ["lesson-ladder", "handoff", "archive", "memory-fallback", "skill-eval"]
+  "session-check": ["lesson-ladder", "handoff", "archive", "memory-fallback", "skill-eval"],
+  "approve-work": ["gate", "estimate", "waves", "brief", "answers", "judge", "hidden-test", "mode"]
 }

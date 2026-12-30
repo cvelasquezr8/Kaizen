@@ -136,7 +136,7 @@ test('a hook sees no KAIZEN, CLAUDE, GIT, ENGRAM, CODEX, secret, cloud or Node o
   // Names, and the values of the runner's own only: no value of this machine is written anywhere.
   const k = kit(t, {
     hooks: { guard: `const names = Object.keys(process.env).filter((name) => /^(KAIZEN_|CLAUDE|GIT_|ENGRAM_|CODEX_|ONEDRIVE|ANTHROPIC_|NODE_OPTIONS|STAND_)|PASS|PWD|SECRET|TOKEN|KEY|CREDENTIAL/i.test(name));
-process.stdout.write(JSON.stringify(Object.fromEntries(names.map((name) => [name, name.startsWith('KAIZEN_') || name === 'CLAUDE_PROJECT_DIR' ? process.env[name] : '']))));` },
+process.stdout.write(JSON.stringify(Object.fromEntries(names.map((name) => [name, /^KAIZEN_|^CLAUDE_PROJECT_DIR$/.test(name) ? process.env[name] : '']))));` },
     events: BASH,
     cases: { one: { F01: (at) => ENTRY(`proof: (r, s) => { if (r.hooks[0]) fs.appendFileSync(${json(at('env'))}, JSON.stringify({ seen: JSON.parse(r.hooks[0].stdout), repo: s.repo }) + '\\n'); return false; },`) } },
   });

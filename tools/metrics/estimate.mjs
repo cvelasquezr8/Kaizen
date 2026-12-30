@@ -2,9 +2,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { plain } from '../../hooks/lib/board-rows.mjs';
 import { readHistory } from './history.mjs';
 import { TYPES, errorPct, record } from './ledger.mjs';
 import { estimateRows } from '../plan-lint/gate.mjs';
+import { planOf, scan } from '../plan-lint/plan-lint.mjs';
 
 const MIN_SAMPLE = 5;
 const FIELDS = ['activeMs', 'wallMs', 'tokens', 'costUsd'];
@@ -74,6 +76,11 @@ export function loadTasks(file) {
   return { tasks, skipped: raw.filter((r) => !known(r)).map((r) => r.task) };
 }
 
+// Every live row of the task table of a plan as one task of the type given: a plan has no Type column.
+export function typedTasks(file, type) {
+  return planOf(scan(fs.readFileSync(file, 'utf8'))).rows.filter((r) => !r.dropped).map((r) => ({ task: plain(r.id), type }));
+}
+
 export const dur = (ms) => `${Math.round(ms / 60000)}m`;
 const tok = (n) => String(Math.round(n));
 const usd = (n) => `$${n.toFixed(2)}`;
@@ -124,16 +131,17 @@ export function recordPlanEstimate(file, itemDir, task, type, { row, base, risk 
 // The approval of a plan, recorded after its row with the words of the owner: exit code 0, or 1 with the refusal and how to
 // record it alone, as the row stays. approval: the approve-work module, which keeps its own refusals. The list names the plan
 // by its absolute path, so it is found from any folder.
-export async function recordPlanApproval(approval, file, { repo = process.cwd(), wsl, quote }) {
+export async function recordPlanApproval(approval, file, { repo = process.cwd(), wsl, quote, mode }) {
   const plan = path.resolve(file).replaceAll('\\', '/');
   try {
-    approval.add({ repo, wsl, plan, quote });
+    approval.add({ repo, wsl, plan, quote, mode });
     return 0;
   } catch (e) {
     const { approvalCommand } = await import('../compliance/close-steps.mjs');
     const command = approvalCommand(fileURLToPath(new URL('../approve-work/approve-work.mjs', import.meta.url)), plan, wsl);
     console.error(`approve-work: ${e.message}`);
-    console.error(`the task row is recorded and the approval is not: record it with ${command ?? 'the add command of approve-work'}`);
+    const again = command && mode ? `${command} --mode ${mode}` : command; // a mode is one of the known words
+    console.error(`the task row is recorded and the approval is not: record it with ${again ?? 'the add command of approve-work'}`);
     return 1;
   }
 }
