@@ -506,6 +506,9 @@ const handoff = (dir, name = 'T1-to-T2.md') => {
   fs.mkdirSync(path.join(dir, 'handoffs'), { recursive: true });
   const file = path.join(dir, 'handoffs', name);
   fs.writeFileSync(file, 'goal and state');
+  // Archived already, so that only the rule handoff has something to say.
+  fs.mkdirSync(path.join(dir, 'archived-sessions', 'before'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'archived-sessions', 'before', 'sess-1.jsonl'), '{}\n');
   return file;
 };
 const usageOf = (w) => path.join(w.base, '.claude', 'kaizen', 'state', 'usage-claude.json');
@@ -915,4 +918,118 @@ fs.readFileSync = (file, ...rest) => {
     assert.deepEqual(both.map((r) => r.status).sort(), [0, 2], both.map((r) => r.stderr).join(''));
     assert.equal(pair.made().length, 1, pair.made().join('\n'));
   }
+});
+
+// The archive rule, on the hook of this checkout: a session that wrote a handoff owes the item its transcript.
+const unarchived = 'a handoff was written and this session is not archived in the item';
+// A handoff file alone: these cases say what the item holds in archived-sessions themselves.
+const note = (dir) => {
+  fs.mkdirSync(path.join(dir, 'handoffs'), { recursive: true });
+  const file = path.join(dir, 'handoffs', 'T2-to-T3.md');
+  fs.writeFileSync(file, 'goal and state');
+  return file;
+};
+const wrote = (dir, minute = 2) => call(minute, 'Write', { file_path: note(dir) });
+const shelved = (dir, ...file) => {
+  const full = path.join(dir, 'archived-sessions', ...file);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, '{}\n');
+};
+const ARCHIVE_LINE = `would-deny archive ${ALPHA} handoff-written`;
+
+test('from session: the archive is due after a handoff of this session, and a folder of the item that holds its transcript proves it', (t) => {
+  // One Stop in a world of its own, after what build put there: the decisions it made.
+  const stopped = (build) => {
+    const w = world(t);
+    const lines = build(w);
+    silent(w.stop({ real: true, lines }));
+    return w;
+  };
+  const [{ time, ...fields }, ...others] = stopped((w) => wrote(w.dir)).decisions();
+  assert.deepEqual(others, []);
+  assert.deepEqual(fields, { session: 'sess-1', caller: 'main', guard: 'session-check', rule: 'archive', verdict: 'would-deny', hatch: null, allowlist: null, reason: `F62 in ${ALPHA}: ${unarchived}`, item: ALPHA, serves: 'F62', cause: 'handoff-written' });
+
+  const byTool = stopped((w) => {
+    const config = path.join(w.base, 'profile');
+    fs.mkdirSync(path.join(config, 'projects', 'C--work-repo'), { recursive: true });
+    fs.writeFileSync(path.join(config, 'projects', 'C--work-repo', 'sess-1.jsonl'), '{}\n');
+    const tmp = path.join(w.base, 'tmp');
+    fs.mkdirSync(tmp);
+    const tool = path.join(repo, 'tools', 'session-archive', 'session-archive.mjs');
+    const run = spawnSync(process.execPath, [tool, '--session', 'sess-1', w.dir, '--slug', 's1', '--title', 'T', '--what', 'did', '--outputs', 'o'],
+      { encoding: 'utf8', env: { ...process.env, HOME: w.base, USERPROFILE: w.base, CLAUDE_CONFIG_DIR: config, TEMP: tmp, TMP: tmp, TMPDIR: tmp } });
+    ran(run);
+    return wrote(w.dir);
+  });
+  assert.deepEqual(byTool.made(), []);
+  // As an export leaves it: more than the transcript, under a name of its own.
+  assert.deepEqual(stopped((w) => {
+    shelved(w.dir, '2026-01-15-export', 'sess-1.jsonl');
+    shelved(w.dir, '2026-01-15-export', 'audit.jsonl');
+    return wrote(w.dir);
+  }).made(), []);
+
+  for (const [label, file] of [
+    ['the archive of another session', ['2026-01-15-other', 'sess-2.jsonl']],
+    ['a transcript with no folder', ['sess-1.jsonl']],
+    ['a transcript a folder deeper', ['2026-01-15-deep', 'sess-1', 'sess-1.jsonl']],
+    ['a folder of that name', ['2026-01-15-folder', 'sess-1.jsonl', 'inside']],
+  ]) {
+    assert.deepEqual(stopped((w) => { shelved(w.dir, ...file); return wrote(w.dir); }).made(), [ARCHIVE_LINE], label);
+  }
+  // Any time of the session counts, and only the item of the handoff is asked.
+  assert.deepEqual(stopped((w) => { w.item('002 - Beta'); return [...wrote(w.dir, 0), under(5)]; }).made(), [ARCHIVE_LINE]);
+
+  for (const [label, build] of [
+    ['no handoff written', (w) => { note(w.dir); return [under(1)]; }],
+    ['the handoff is gone', (w) => { const file = note(w.dir); fs.rmSync(file); return call(2, 'Write', { file_path: file }); }],
+    ['a call that failed', (w) => call(2, 'Write', { file_path: note(w.dir) }, { failed: true })],
+    // With nothing written the handoffs of an item are not even read.
+    ['handoffs that cannot be read and nothing written', (w) => { fs.writeFileSync(path.join(w.dir, 'handoffs'), ''); return [under(1)]; }],
+  ]) {
+    assert.deepEqual(stopped(build).made(), [], label);
+  }
+});
+
+test('from session: in enforce mode the archive is one line with the command of the handoff, and one that cannot be read refuses nobody', (t) => {
+  const env = { KAIZEN_ROOT: 'C:/Kaizen' };
+  const session = 'abcdef12-3456-7890';
+  const command = (dir) => `node C:/Kaizen/tools/session-archive/session-archive.mjs --session ${session} '${dir.replace('$', '\\x24')}' --slug 002-be-ta-abcdef12 --title '002 - Be\\x24ta' --what "<what was done>" --outputs "<files or commits>"`;
+  const named = "'002 - Be\\x24ta'";
+  const w = world(t);
+  const dir = w.item('002 - Be$ta', session);
+  w.guards({ mode: 'enforce' });
+  const stop = (lines, extra) => w.stop({ real: true, session, lines, env, extra });
+
+  // A crossing with no handoff: one line that names both commands, and the Stop after it is silent.
+  const crossed = [over(1)];
+  const first = stop(crossed);
+  ran(first, 2);
+  assert.deepEqual(stderrLines(first), [`task-close-check: F61 in ${named}: ${passed(1)}: run the task-rollover skill, then ${command(dir)}`]);
+  silent(stop(crossed));
+  const lines = [...crossed, ...wrote(dir)];
+  silent(stop(lines, { stop_hook_active: true }));
+  // At a later Stop the handoff is there and the archive is not.
+  const later = stop(lines);
+  ran(later, 2);
+  assert.deepEqual(stderrLines(later), [`task-close-check: F62 in ${named}: ${unarchived}: ${command(dir)}`]);
+  silent(stop(lines));
+  assert.deepEqual(w.made(), [`deny handoff 002 - Be$ta context ${when(1)}`, 'deny archive 002 - Be$ta handoff-written']);
+
+  const failed = 'task-close-check: session rule archive failed';
+  const unread = (label, build, start) => {
+    const bad = world(t);
+    bad.guards({ mode: 'enforce' });
+    const preload = build(bad);
+    const r = bad.stop({ real: true, lines: wrote(bad.dir), preload });
+    onlyLine(r, start);
+    assert.deepEqual(bad.decisions(), [], label);
+  };
+  unread('archived-sessions that is a file', (bad) => { fs.writeFileSync(path.join(bad.dir, 'archived-sessions'), ''); }, `${failed} in ${ALPHA}: `);
+  unread('a transcript that cannot be looked at', (bad) => {
+    shelved(bad.dir, '2026-01-15-held', 'sess-1.jsonl');
+    return bad.preload("const stat = fs.statSync;\nfs.statSync = (file, ...rest) => { if (String(file).includes('2026-01-15-held')) throw Object.assign(new Error('EACCES: held'), { code: 'EACCES' }); return stat(file, ...rest); };");
+  }, `${failed} in ${ALPHA}: `);
+  // The handoffs cannot be listed after the handoff was written.
+  unread('handoffs that cannot be read', (bad) => bad.preload("const list = fs.readdirSync;\nfs.readdirSync = (folder, ...rest) => { if (String(folder).endsWith('handoffs')) throw Object.assign(new Error('EACCES: held'), { code: 'EACCES' }); return list(folder, ...rest); };"), `${failed}: `);
 });

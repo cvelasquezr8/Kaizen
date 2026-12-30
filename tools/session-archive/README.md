@@ -3,6 +3,7 @@ Archives one exported session zip into an Item: extract, redact, rescan, index. 
 
 ```
 node tools/session-archive/session-archive.mjs <zip> <item-dir> --slug <slug> --title <title> --id <session-id> --what <text> --outputs <text> [--date YYYY-MM-DD]
+node tools/session-archive/session-archive.mjs --session <session id> <item-dir> --slug <slug> --title <title> --what <text> --outputs <text> [--date YYYY-MM-DD]
 ```
 - Writes `<item-dir>/archived-sessions/<date>-<slug>/` (`--date` defaults to today, local time) and appends one row to `<item-dir>/archived-sessions/INDEX.md`: `| <date> | <title> | <id> | <what> | <outputs>; `<date>-<slug>/` |`. A `|` in a cell becomes `\|` and a line break becomes a space. A missing INDEX.md is created with a header and CRLF; an existing one keeps its line endings.
 - Every flag except `--date` is required, none repeats, none may be empty. `--slug` is `^[a-z0-9][a-z0-9-]*$`, `--id` is `^[A-Za-z0-9_-]+$`.
@@ -12,6 +13,10 @@ node tools/session-archive/session-archive.mjs <zip> <item-dir> --slug <slug> --
 - Retry: a write, copy, remove or INDEX publish that fails with `EBUSY`, `EPERM` or `EACCES` (a file held for a moment by an antivirus scan or an indexer) is tried up to 6 times, waiting 100, 200, 400, 800 and 1600 ms between tries; any other error code (for example `ENOSPC`) is not retried. Every retried step gives the same end state when repeated; the INDEX publish checks the file again before each try and never adds the row twice. The `tar`/`unzip` process itself is not retried.
 - One transcript per session: the export holds it twice, as `<session id>.jsonl` and `transcript.jsonl`. When the two are the same bytes after redaction (top level only, and one other `.jsonl` beside `transcript.jsonl`), only `<session id>.jsonl` is copied, the name transcript readers go by (`metrics session <file.jsonl>` takes the id and its `<session id>/subagents/` from it). `<files>` counts what the folder holds; `<redactions>` counts both copies. In any other case every file is copied.
 - Prints `archived <folder>: <files> files, <redactions> redactions, <skipped> binary skipped, index row added`, preceded by one `skipped binary: <path>` line per skipped file. The staging folder is removed after success; if that removal still fails after the retries the run exits 0 and prints one stderr line `session-archive: warning: staging folder <dir> could not be removed (<code>)`.
+- With `--session` there is no zip and no desktop app is needed, so it also works in a command line session. The only positional is the item folder, and `--id` is refused (exit 2): the id is the one of `--session`, with the same pattern.
+- The transcript is `<profile>/projects/<any folder>/<session id>.jsonl` of the running profile (`CLAUDE_CONFIG_DIR`, else `~/.claude`), looked for in the real folders directly under `projects`; a linked one is not followed. It is copied to the staging folder with the folder `<session id>/` beside it, whole, when there is one (subagents, tool results), and from there every step is the one of a zip. The source is only read; a link in it is copied as a link and refused (exit 1).
+- No transcript, or more than one, is a usage error (exit 2, nothing written): the line says how many were found and where it looked, and a `projects` folder that is not there holds none. One that cannot be read is exit 1, nothing written.
+- The session may be running while it is archived: its last line may be cut in the middle. That is accepted: what was written up to the copy is archived.
 
 Exit codes:
 - `0` archived.

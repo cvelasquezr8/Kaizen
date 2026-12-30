@@ -1293,3 +1293,215 @@ test('SD.u where the file system gives no file identity nothing is deleted', (t)
   assert.deepEqual(fs.readdirSync(folder).sort(), [MAIN, COPY].sort());
   assert.equal(lineOf(r, '2026-12-01-anonymous'), '2026-12-01-anonymous: left untouched: no file identity, the folder cannot be checked');
 });
+
+// The second source: the transcript of a session of the running profile, with no export. Every run has a scratch profile and
+// a staging root of its own.
+const PROJECT = 'C--work-repo';
+const SIDE = path.join(SID, 'subagents', 'agent-a1.jsonl');
+const RESULT = path.join(SID, 'tool-results', 'toolu_1.txt');
+const turn = (text) => `${JSON.stringify({ type: 'user', sessionId: SID, message: { role: 'user', content: text } })}\n`;
+const sessionArgs = (item) => ['--session', SID, item, '--slug', 's1', '--title', 'T1 - Title', '--what', 'did work', '--outputs', 'out.md', '--date', '2026-12-14'];
+const SESSION_ROW = `| 2026-12-14 | T1 - Title | ${SID} | did work | out.md; \`2026-12-14-s1/\` |`;
+
+// files: { 'path under one project folder of the profile': string | Buffer }.
+function projectFiles(config, files, project = PROJECT) {
+  const folder = path.join(config, 'projects', project);
+  fs.mkdirSync(folder, { recursive: true });
+  for (const [rel, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(folder, rel)), { recursive: true });
+    fs.writeFileSync(path.join(folder, rel), body);
+  }
+  return folder;
+}
+
+// One scratch world: a profile, an item with an INDEX, and call(args, plan) that runs the tool on them.
+function sessionWorld(t) {
+  const dir = scratch(t);
+  const L = locked(dir);
+  const config = path.join(dir, 'profile');
+  fs.mkdirSync(config);
+  const item = freshItem(dir, 'work', true);
+  const call = (args = sessionArgs(item), plan = []) => L.call(plan, args, { CLAUDE_CONFIG_DIR: config, HOME: dir, USERPROFILE: dir });
+  return { dir, L, config, item, call, folder: path.join(item, DATED) };
+}
+
+// Nothing of this run stays: the item is as it was before, and no staging folder is left.
+function nothingWritten(w, before, label) {
+  assert.deepEqual(snapshot(w.item), before, label);
+  assert.equal(fs.readFileSync(indexOf(w.item), 'utf8'), SEED_INDEX, label);
+  assert.deepEqual(w.L.stagingLeft(), [], `${label}: staging folder left`);
+}
+
+function refusedWith(r, status, label) {
+  assert.equal(r.status, status, `${label}: ${r.stderr}`);
+  assert.equal(r.stdout, '', label);
+  assert.equal(stderrLines(r), 1, `${label}: ${r.stderr}`);
+}
+
+test('from session: the transcript, its subagents and its tool results land in the dated folder, with the row and the counts; the source is unchanged', (t) => {
+  const w = sessionWorld(t);
+  const files = {
+    [MAIN]: turn('hello') + turn('again'),
+    [SIDE]: turn(`mail ${MAIL}`),
+    [path.join(SID, 'subagents', 'agent-a1.meta.json')]: '{"agentType":"worker"}',
+    [RESULT]: 'ok\n',
+    [path.join(SID, 'tool-results', 'shot.png')]: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2]),
+  };
+  projectFiles(w.config, files);
+  projectFiles(w.config, { 'another-session.jsonl': turn('not this one') });
+  projectFiles(w.config, { 'another-session.jsonl': turn('nor this one') }, 'C--work-other');
+  const source = treeOf(w.config);
+  const r = w.call();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  assert.equal(r.stdout.trim(), `skipped binary: ${path.join(SID, 'tool-results', 'shot.png')}\narchived ${w.folder}: 5 files, 1 redactions, 1 binary skipped, index row added`);
+  const stored = treeOf(w.folder);
+  assert.deepEqual(Object.keys(stored), Object.keys(files).sort());
+  for (const [rel, body] of Object.entries(files)) {
+    if (rel !== SIDE) assert.equal(stored[rel], Buffer.from(body).toString('base64'), rel);
+  }
+  assert.equal(fs.readFileSync(path.join(w.folder, SIDE), 'utf8'), turn('mail [REDACTED-EMAIL]'));
+  assert.equal(fs.readFileSync(indexOf(w.item), 'utf8'), `${SEED_INDEX}${SESSION_ROW}\r\n`);
+  assert.deepEqual(treeOf(w.config), source, 'the source changed');
+  assert.deepEqual(w.L.stagingLeft(), []);
+});
+
+test('from session: a secret in the transcript, in a subagent file, in the title and in --what is redacted and is nowhere in the item', (t) => {
+  const w = sessionWorld(t);
+  projectFiles(w.config, { [MAIN]: turn(`key ${ANT}`), [SIDE]: turn(`token ${GHP}`) });
+  const source = treeOf(w.config);
+  const r = w.call(['--session', SID, w.item, '--slug', 's1', '--title', `T1 ${MAIL}`, '--what', `used ${ANT}`, '--outputs', 'out.md', '--date', '2026-12-14']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), `archived ${w.folder}: 2 files, 4 redactions, 0 binary skipped, index row added`);
+  for (const secret of [ANT, GHP, MAIL]) assert.deepEqual(holds(w.item, secret), [], secret);
+  assert.ok(fs.readFileSync(indexOf(w.item), 'utf8').includes(`| T1 [REDACTED-EMAIL] | ${SID} | used ${'s' + 'k-ant-[REDACTED]'} |`));
+  assert.deepEqual(treeOf(w.config), source, 'the source changed');
+});
+
+test('from session: no transcript, two transcripts and no projects folder exit 2 with the count in the line, and the item is unchanged', (t) => {
+  for (const [label, count, build] of [
+    ['no transcript', 0, (config) => projectFiles(config, { 'another-session.jsonl': turn('x'), [path.join('nested', MAIN)]: turn('x') })],
+    ['two transcripts', 2, (config) => { projectFiles(config, { [MAIN]: turn('x') }); projectFiles(config, { [MAIN]: turn('y') }, 'C--work-other'); }],
+    ['no projects folder', 0, () => {}],
+  ]) {
+    const w = sessionWorld(t);
+    build(w.config);
+    const before = snapshot(w.item);
+    const r = w.call();
+    refusedWith(r, 2, label);
+    assert.ok(r.stderr.startsWith(`session-archive: found ${count} transcripts ${MAIN} in the folders of ${path.join(w.config, 'projects')}, expected 1 (usage: `), `${label}: ${r.stderr}`);
+    nothingWritten(w, before, label);
+  }
+});
+
+test('from session: --id, two positionals, an id with a slash or dots and a repeated --session exit 2 and leave the item unchanged', (t) => {
+  const w = sessionWorld(t);
+  projectFiles(w.config, { [MAIN]: turn('x') });
+  const before = snapshot(w.item);
+  const usage = ' (usage: node session-archive.mjs --session <session id> <item-dir> --slug <slug> --title <title> --what <text> --outputs <text> [--date YYYY-MM-DD])';
+  const rest = sessionArgs(w.item).slice(3);
+  for (const [args, message] of [
+    [[...sessionArgs(w.item), '--id', SID], '--id is not taken with --session'],
+    [[...sessionArgs(w.item), 'export.zip'], 'expected <item-dir>'],
+    [['--session', SID, ...rest], 'expected <item-dir>'],
+    [['--session', `../${SID}`, w.item, ...rest], '--session must match ^[A-Za-z0-9_-]+$'],
+    [['--session', `a\\${SID}`, w.item, ...rest], '--session must match ^[A-Za-z0-9_-]+$'],
+    [['--session', '..', w.item, ...rest], '--session must match ^[A-Za-z0-9_-]+$'],
+    [[...sessionArgs(w.item), '--session', SID], '--session is repeated'],
+  ]) {
+    const r = w.call(args);
+    refusedWith(r, 2, message);
+    assert.equal(r.stderr.trimEnd(), `session-archive: ${message}${usage}`);
+    nothingWritten(w, before, message);
+  }
+});
+
+test('from session: a secret the second scan still finds exits 1, keeps and names the staging folder and leaves nothing in the item', (t) => {
+  const w = sessionWorld(t);
+  projectFiles(w.config, { [MAIN]: turn(`key ${ANT}`) });
+  const before = snapshot(w.item);
+  const r = w.call(sessionArgs(w.item), [{ fn: 'writeFileSync', match: MAIN, action: 'noop' }]);
+  refusedWith(r, 1, 'second scan');
+  const left = w.L.stagingLeft();
+  assert.equal(left.length, 1, 'the staging folder is kept');
+  assert.ok(r.stderr.includes(`staging folder kept: ${path.join(w.L.tmp, left[0], MAIN)}`), r.stderr);
+  assert.deepEqual(snapshot(w.item), before);
+  assert.equal(fs.readFileSync(indexOf(w.item), 'utf8'), SEED_INDEX);
+  assert.deepEqual(holds(w.item, ANT), []);
+});
+
+test('from session: a link in the session exits 1 and writes nothing; a linked project folder is not followed', (t) => {
+  const outside = (w) => {
+    const folder = path.join(w.dir, 'outside');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'private.txt'), 'not part of the session\n');
+    return folder;
+  };
+  for (const [label, link] of [
+    ['a link inside the session folder', path.join(SID, 'tool-results', 'linked')],
+    ['the session folder is a link', SID],
+  ]) {
+    const w = sessionWorld(t);
+    const target = outside(w);
+    const folder = projectFiles(w.config, { [MAIN]: turn('x') });
+    fs.mkdirSync(path.dirname(path.join(folder, link)), { recursive: true });
+    fs.symlinkSync(target, path.join(folder, link), 'junction');
+    const before = snapshot(w.item);
+    const r = w.call();
+    refusedWith(r, 1, label);
+    assert.ok(r.stderr.includes(`extracted link or path outside the folder: ${link}`), `${label}: ${r.stderr}`);
+    nothingWritten(w, before, label);
+    assert.deepEqual(fs.readdirSync(target), ['private.txt'], `${label}: the target of the link changed`);
+  }
+
+  const w = sessionWorld(t);
+  const target = outside(w);
+  fs.writeFileSync(path.join(target, MAIN), turn('through a link'));
+  fs.mkdirSync(path.join(w.config, 'projects'));
+  fs.symlinkSync(target, path.join(w.config, 'projects', 'C--linked'), 'junction');
+  const alone = w.call();
+  refusedWith(alone, 2, 'a linked project folder alone');
+  assert.match(alone.stderr, /found 0 transcripts/);
+  projectFiles(w.config, { [MAIN]: turn('the real one') });
+  const r = w.call();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(path.join(w.folder, MAIN), 'utf8'), turn('the real one'));
+});
+
+test('from session: a copy into staging that fails and a projects folder that cannot be read exit 1, with no dated folder and no staging folder', (t) => {
+  const w = sessionWorld(t);
+  const folder = projectFiles(w.config, { [MAIN]: turn('x'), [RESULT]: 'ok\n' });
+  const before = snapshot(w.item);
+  const projects = path.dirname(folder);
+  for (const [label, rule] of [
+    ['the copy of the transcript', { fn: 'cpSync', endsWith: MAIN, match: projects, code: 'ENOSPC' }],
+    ['the copy of the session folder', { fn: 'cpSync', endsWith: SID, match: projects, code: 'ENOSPC' }],
+    ['the look at the session folder', { fn: 'lstatSync', endsWith: SID, match: projects, code: 'EACCES' }],
+    ['the look for the transcript', { fn: 'lstatSync', endsWith: MAIN, match: projects, code: 'EACCES' }],
+    ['the listing of projects', { fn: 'readdirSync', endsWith: 'projects', match: projects, code: 'EACCES' }],
+  ]) {
+    const r = w.call(sessionArgs(w.item), [rule]);
+    refusedWith(r, 1, label);
+    assert.ok(w.L.fired().length, `${label}: nothing was made to fail`);
+    assert.ok(r.stderr.includes(rule.code), `${label}: ${r.stderr}`);
+    nothingWritten(w, before, label);
+  }
+  // A projects that is no folder at all is not read as no projects.
+  fs.rmSync(projects, { recursive: true });
+  fs.writeFileSync(projects, '');
+  const r = w.call();
+  refusedWith(r, 1, 'projects is a file');
+  nothingWritten(w, before, 'projects is a file');
+});
+
+test('from session: a session with no folder of its own and a last line that is cut are archived as they are', (t) => {
+  const w = sessionWorld(t);
+  const body = `${turn('first')}{"type":"assistant","message":{"content":"cut in the mid`;
+  projectFiles(w.config, { [MAIN]: body });
+  const r = w.call();
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), `archived ${w.folder}: 1 files, 0 redactions, 0 binary skipped, index row added`);
+  assert.deepEqual(fs.readdirSync(w.folder), [MAIN]);
+  assert.equal(fs.readFileSync(path.join(w.folder, MAIN), 'utf8'), body);
+  assert.equal(fs.readFileSync(indexOf(w.item), 'utf8'), `${SEED_INDEX}${SESSION_ROW}\r\n`);
+});

@@ -22,6 +22,8 @@
 // running profile is at its stop line; its proof is a file of <item>/handoffs/ that this session wrote at that moment or
 // later. The moment of a window is the first Stop that read it at its line, kept until a reading is under it or the window
 // it was read in has reset or, where no reset time was read, has lasted its whole length.
+// The rule archive is due when this session wrote a file of <item>/handoffs/ that is still there, at any time; its proof is a
+// folder of <item>/archived-sessions/ that holds <session id>.jsonl.
 //
 // node session-rules.mjs --modes <guard home>...   the mode of each rule in each home
 import fs from 'node:fs';
@@ -88,18 +90,21 @@ function usageCrossings(state) {
   return judged.crossings;
 }
 
-// Whether a file directly in <item>/handoffs/ was written by a call of this session at that time or later: the reply that
-// crosses the limit was already over it.
-function handedOff(item, since, writes = new Map()) {
-  const folder = path.join(item, 'handoffs');
-  let entries;
+// What a folder holds: nothing when it is not there; any other failure to read it is thrown.
+function entriesOf(folder) {
   try {
-    entries = fs.readdirSync(folder, { withFileTypes: true });
+    return fs.readdirSync(folder, { withFileTypes: true });
   } catch (err) {
-    if (err.code === 'ENOENT') return false;
+    if (err.code === 'ENOENT') return [];
     throw err;
   }
-  const later = [...writes.values()].filter(({ at }) => at >= since);
+}
+
+// Whether a file directly in <item>/handoffs/ was written by a call of this session, with since at that time or later: the
+// reply that crosses the limit was already over it.
+function handedOff(item, since, writes = new Map()) {
+  const entries = entriesOf(path.join(item, 'handoffs'));
+  const later = [...writes.values()].filter(({ at }) => since === undefined || at >= since);
   return entries.some((entry) => {
     if (!entry.isFile()) return false;
     const named = slashed(`handoffs/${entry.name}`);
@@ -113,13 +118,20 @@ function handedOff(item, since, writes = new Map()) {
 // written as data, as everywhere.
 const word = (value) => (shellWord(value) === value && /[^\w./:-]/.test(value) ? `'${value}'` : shellWord(value));
 
-// The handoff and the archive of the session, in one line: a session is held only once.
-function handoffCommand(item, session) {
+// Whether a folder directly in <item>/archived-sessions/ holds the transcript of the session, from an export or from the tool.
+function archivedIn(item, session) {
+  const archived = path.join(item, 'archived-sessions');
+  return entriesOf(archived).some((entry) => entry.isDirectory()
+    && fs.statSync(path.join(archived, entry.name, `${session}.jsonl`), { throwIfNoEntry: false })?.isFile());
+}
+
+// The command that archives the session into the item.
+function archiveCommand(item, session) {
   const name = path.basename(item);
   const slug = `${name.replace(/\d{4}-\d{2}-\d{2}/g, '')}-${session.slice(0, 8)}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   const tool = 'tools/session-archive/session-archive.mjs';
   const script = process.env.KAIZEN_ROOT ? word(`${process.env.KAIZEN_ROOT}/${tool}`) : `<KAIZEN_ROOT>/${tool}`;
-  return `run the task-rollover skill, then node ${script} --session ${word(session)} ${word(item)} --slug ${slug} --title ${word(name)} --what "<what was done>" --outputs "<files or commits>"`;
+  return `node ${script} --session ${word(session)} ${word(item)} --slug ${slug} --title ${word(name)} --what "<what was done>" --outputs "<files or commits>"`;
 }
 
 export const RULES = [{
@@ -132,7 +144,18 @@ export const RULES = [{
     for (const crossing of usageCrossings(state)) yield* inEach(crossing);
   },
   missing: ({ item, since, passed }, { writes }) => (handedOff(item, since, writes) ? null : `${passed} and no handoff was written after it`),
-  command: ({ item }, { session }) => handoffCommand(item, session),
+  // The handoff and the archive of the session, in one line: a session is held only once.
+  command: ({ item }, { session }) => `run the task-rollover skill, then ${archiveCommand(item, session)}`,
+}, {
+  name: 'archive',
+  serves: 'F62',
+  *due({ items, writes }) {
+    // With nothing written, no folder of an item is read.
+    if (!writes) return;
+    for (const { dir } of items) if (handedOff(dir, undefined, writes)) yield { item: dir, key: 'handoff-written' };
+  },
+  missing: ({ item }, { session }) => (archivedIn(item, session) ? null : 'a handoff was written and this session is not archived in the item'),
+  command: ({ item }, { session }) => archiveCommand(item, session),
 }];
 
 const ENTRY = 'session-check';
