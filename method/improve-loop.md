@@ -7,15 +7,15 @@ Sources (paraphrased, not copied):
 - Harness2, Propose-Probe-Compose: https://github.com/google-research/harness2
 - A video on a self-improving agent harness (local transcript, Spanish, owner's copy). Its one line worth keeping: "se apunta lo que se ha probado que funciona".
 
-Idea: a rule is not kept because it sounds right. It is kept because the same task, run again with the change, comes out better. The model weights never change; only the harness does (prompts, skills, scripts, hooks, memory). (not yet practiced)
+Idea: a rule is not kept because it sounds right. It is kept because the same task, run again with the change, comes out better. The model weights never change; only the harness does (prompts, skills, scripts, hooks, memory). (in part)
 Recording, placing and retiring a lesson, and the control outcomes: `method/lessons.md`.
 
 ## Signals
-(not yet practiced) Run the loop only on one of these:
-- an owner correction;
-- a CONFIRMED finding (see `method/judges.md`);
-- a task that needed more than one fix;
-- something that repeats inside one project, for that project only: Kaizen proposes a skill, a script or a hook of that project, and adds it only with the owner's OK.
+Run the loop only on one of these: (in part)
+- an owner correction; (in part)
+- a CONFIRMED finding (see `method/judges.md`); (in part)
+- a task that needed more than one fix; (in part)
+- something that repeats inside one project, for that project only: Kaizen proposes a skill, a script or a hook of that project, and adds it only with the owner's OK. (guidance)
 
 No signal, no loop. Do not run it for taste or for fun.
 
@@ -39,23 +39,23 @@ Had the worker done these right the first time, the result would have been bette
 - Each proposal states the failure it fixes, or the repetition it ends, and the evidence from the trace.
 
 ## Probe
-Test each proposal before it is kept.
-- Same task, same model, same inputs, with the changed harness; then compare with the first run.
-- Compare with the hidden score formula (passed hidden assertions / total x 100, `method/hidden-judge.md`) and the validators, never with how the output looks. Record both runs' scores only in the orchestrator-only score file.
-- One change per probe, so a gain has one cause.
-- Before and after (E6) also compare the `metrics.mjs session` numbers (tokens, cost) of the same task and model.
-- A proposal that does not clearly help is not kept. Record that too.
+Test each proposal before it is kept. (in part)
+- Same task, same model, same inputs, with the changed harness; then compare with the first run. (in part)
+- Compare with the hidden score formula (passed hidden assertions / total x 100, `method/hidden-judge.md`) and the validators, never with how the output looks. Record both runs' scores only in the orchestrator-only score file. (in part)
+- One change per probe, so a gain has one cause. (in part)
+- Before and after (E6) also compare the `metrics.mjs session` numbers (tokens, cost) of the same task and model. (in part)
+- A proposal that does not clearly help is not kept. Record that too. (in part)
 - Run the probe in an isolated copy or temp folder; never on the owner's live data.
 
 ## Compose
-(not yet practiced) The orchestrator reads the probe results and decides.
+The orchestrator reads the probe results and decides. (in part)
 - KEEP_BASE (adopt nothing, keep the harness as it was) is a valid result, not a failure.
-- Adopt at most one change per round: one the probe shows helps, with control outcome accept. A second helpful one waits for a later round.
-- Check the adopted change does not contradict an earlier lesson or a rule in CORE.md.
-- Write why each change was adopted or dropped. The owner is told only what changed.
+- Adopt at most one change per round: one the probe shows helps, with control outcome accept. A second helpful one waits for a later round. (in part)
+- Check the adopted change does not contradict an earlier lesson or a rule in CORE.md. (guidance)
+- Write why each change was adopted or dropped. The owner is told only what changed. (guidance)
 
 ## Cost
-- A loop costs more tokens per run: an extra worker run, two editors, one probe per proposal.
+- (guidance) A loop costs more tokens per run: an extra worker run, two editors, one probe per proposal.
 - Reserve it for the signals above and for work where an error is expensive.
 - Read the item's metrics report (`METRICS-REPORT.md`) to pick what to keep and what to drop: a step or auditor with a high cost per confirmed finding is a drop candidate, one that finds many is a keep.
 - First lessons are costly. Later runs get cheaper as the library answers more and the probe set stays small.

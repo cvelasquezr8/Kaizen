@@ -533,7 +533,7 @@ const RULES = [
 ];
 const ITEM_CHECKS = ['board', 'ledger', 'readme', 'audit-table', 'lessons'];
 const MARKERS = [
-  ['notYetPracticed', (l) => /not yet practiced/i.test(l)], ['guidance', (l) => l.includes('(guidance)')],
+  ['notYetPracticed', (l) => /not yet practiced/i.test(l)], ['inPart', (l) => l.includes('(in part)')], ['guidance', (l) => l.includes('(guidance)')],
   ['logMode', (l) => l.includes('Log mode')], ['knownDefect', (l) => l.includes('Known defect')],
 ];
 const oneLine = (m) => String(m).replace(/\s+/g, ' ').trim();
@@ -839,7 +839,7 @@ function practiceSection(p) {
   if (!p) return 'not computed (report made before the Practice section)';
   const { weeklyRun: run, tools, audits: a, estimates: e, markers: m } = p;
   const counts = tools.counts;
-  const markerRows = [...m.files.map((f) => [f.file, f.notYetPracticed, f.guidance, f.logMode, f.knownDefect]), ['Total', m.total.notYetPracticed, m.total.guidance, m.total.logMode, m.total.knownDefect]];
+  const markerRows = [...m.files.map((f) => [f.file, f.notYetPracticed, f.inPart, f.guidance, f.logMode, f.knownDefect]), ['Total', m.total.notYetPracticed, m.total.inPart, m.total.guidance, m.total.logMode, m.total.knownDefect]];
   return [
     run.previous === null ? 'weekly run: no previous report' : `weekly run: previous report ${run.previous} ends ${run.previousTo}; missed weeks ${run.missedWeeks}`,
     '### Task rules',
@@ -862,7 +862,7 @@ function practiceSection(p) {
     '### Estimates and memory',
     bullets([['estimates', `${e.withEstimate} of ${e.closes} window closes have a wall estimate (see ## Estimate vs actual)`], ['memory', p.memory]]),
     '### Not-yet-practiced markers',
-    m.error ? bullets([['markers', `unknown (${m.error})`]]) : table(['File', 'Not yet practiced', 'Guidance', 'Log mode', 'Known defect'], markerRows),
+    m.error ? bullets([['markers', `unknown (${m.error})`]]) : table(['File', 'Not yet practiced', 'In part', 'Guidance', 'Log mode', 'Known defect'], markerRows),
   ].join('\n\n');
 }
 

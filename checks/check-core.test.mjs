@@ -32,6 +32,9 @@ function rootWith(mutate) {
   fs.copyFileSync(`${REPO}/checks/check-core.mjs`, `${root}/checks/check-core.mjs`);
   const lines = fs.readFileSync(`${REPO}/CORE.md`, 'utf8').split('\r\n');
   const { first, end } = tableRows(lines);
+  // CORE.md sits a few bytes under its size cap, so a copy that grows would fail the size rule too. Line 5, which no
+  // rule reads, is shortened to leave the room.
+  if (mutate) lines[4] = 'Practice: shortened in this copy.';
   const out = mutate ? mutate(lines, first, end) || lines : lines;
   fs.writeFileSync(`${root}/CORE.md`, out.join('\r\n'));
   return root;
@@ -94,7 +97,7 @@ function failsRule3(start, fn, missing) {
 }
 
 test('a copy with the old plan bar fails rule 3', () => {
-  failsRule3('- Plan judge:', () => '- Plan judge: a blind model that did not write the plan refutes it against the rubric; only findings the finding verifier confirms cut the score. Approve only at 90/100 or more. (not yet practiced)', 'The score is advice');
+  failsRule3('- Plan judge:', () => '- Plan judge: a blind model that did not write the plan refutes it against the rubric; only findings the finding verifier confirms cut the score. Approve only at 90/100 or more. (in part)', 'The score is advice');
 });
 
 test('a copy with the old panel rule fails rule 3', () => {
@@ -109,8 +112,13 @@ test('a copy whose recheck need not find the fixes fails rule 3', () => {
   failsRule3('- Plan judge:', (l) => l.replace('finds those fixes in place.', 'does not need to find the fixes.'), 'finds those fixes in place');
 });
 
-test('a copy without the not yet practiced marker on the plan judge fails rule 3', () => {
-  failsRule3('- Plan judge:', (l) => l.replace(' (not yet practiced)', ''), '(not yet practiced)');
+test('a copy without the in part marker on the plan judge fails rule 3', () => {
+  failsRule3('- Plan judge:', (l) => l.replace(' (in part)', ''), '(in part)');
+});
+
+test('a copy without the guidance mark on the catalog row fails rule 4 and names row 11', () => {
+  const r = check(rootWith((lines, first) => { lines[first + 10] = lines[first + 10].replace(' (guidance)', ''); }));
+  assertOnlyRule4Fails(r, /21 rows, mismatching rows \[11\]/);
 });
 test('a copy with one row added fails rule 4', () => {
   const r = check(rootWith((lines, first, end) => { lines.splice(end, 0, '| An extra situation | `method/extra.md` |'); }));
