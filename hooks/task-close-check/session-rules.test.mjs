@@ -406,6 +406,25 @@ test('session rules: with no entry each rule has its default, a rule an entry le
   assert.deepEqual(w.made(), [`would-deny lesson-ladder ${ALPHA} k1`]);
 });
 
+test('session rules: --modes fails on a home where a rule has a mode that is not the shipped one, and names each', (t) => {
+  const w = world(t);
+  const env = { ...process.env, HOME: w.base, USERPROFILE: w.base, KAIZEN_GUARD_HOME: '' };
+  const modes = (name, rules) => {
+    const at = path.join(w.base, name);
+    fs.mkdirSync(at);
+    w.guards({ mode: 'log', rules }, at);
+    const r = spawnSync(process.execPath, [shipped, '--modes', at], { encoding: 'utf8', env });
+    return [at, r.status, r.stdout.trimEnd().split('\n').at(-1)];
+  };
+  const [one, ...inLog] = modes('one', { ...MODES, 'lesson-ladder': 'log' });
+  assert.deepEqual(inLog, [1, `MODES FAIL ${one}: not as shipped lesson-ladder log`]);
+  const [all, ...allLog] = modes('all', Object.fromEntries(Object.keys(MODES).map((name) => [name, 'log'])));
+  assert.deepEqual(allLog, [1, `MODES FAIL ${['lesson-ladder', 'memory-fallback', 'skill-eval'].map((name) => `${all}: not as shipped ${name} log`).join('; ')}`]);
+  const [raised, ...enforced] = modes('raised', { ...MODES, handoff: 'enforce' });
+  assert.deepEqual(enforced, [1, `MODES FAIL ${raised}: not as shipped handoff enforce`]);
+  assert.deepEqual(modes('shipped', MODES).slice(1), [0, 'MODES OK 1: 3 enforce, 2 log']);
+});
+
 test('session rules: --modes prints the mode of each rule of each home, and MODES OK only when every entry names all five', (t) => {
   const w = world(t);
   // The user home of every run is scratch, and its default guard home names all five: what an empty home would fall back to.

@@ -11,6 +11,7 @@ import { parse, isParam, gitArgs } from '../lib/shell-parse.mjs';
 import { normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { outsideSession } from '../lib/process-tree.mjs';
 import { inTemp, plainAbsolute } from '../lib/scratch.mjs';
+import { SAFE, SAFE_ENV, safeArgs } from '../lib/safe-git.mjs';
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
 const SUBAGENT_GIT = new Set(['commit', 'push', 'merge', 'rebase', 'tag', 'reset']);
@@ -193,10 +194,12 @@ const NAMES = [
 
 // git in the command's cwd. An answer ("not a repository", "outside the repository") is not an error; anything else is.
 function gitOut(cwd, args) {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 2000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  const start = (words) => spawnSync('git', [...SAFE, ...words], { cwd, encoding: 'utf8', timeout: 2000, env: { ...process.env, ...SAFE_ENV, GIT_OPTIONAL_LOCKS: '0' } });
+  const { failed, args: safe } = safeArgs(args, start);
+  const r = failed ?? start(safe);
   if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);
   if (r.status === 0) return r.stdout;
-  if (/not a git repository|outside repository/.test(r.stderr)) return null;
+  if (/not a git repository|outside repository|cannot use bare repository/.test(r.stderr)) return null;
   throw new Error(`git ${args[0]} failed: ${r.stderr.trim().slice(0, 200)}`);
 }
 

@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeShare } from '../worker-report/fixtures/fake-share.mjs';
+import { SAFE } from '../lib/safe-git.mjs';
+import { control, edit, makeRepo as planRepo, nestedBare, plant, plantNamed } from '../worker-report/fixtures/planted.mjs';
 
 const hook = fileURLToPath(new URL('./judge-tripwire.mjs', import.meta.url));
 const judgeTool = fileURLToPath(new URL('../../tools/judge/judge.mjs', import.meta.url));
@@ -652,7 +654,7 @@ test('WSL.a a cwd on the share is diffed by git inside the distribution: clean, 
   assert.equal(s.check('clean', { cwd }), 'clean', JSON.stringify(s.logLines()));
   const calls = s.calls();
   for (const c of calls) assert.deepEqual(c.slice(0, 8), ['-d', DISTRO, '--exec', 'git', '-C', '/repo', '-c', 'core.fsmonitor=false']);
-  assert.deepEqual(calls.map((c) => c[8]), ['rev-parse', 'rev-parse', 'diff', 'ls-files']);
+  assert.deepEqual(calls.map((c) => c[6 + SAFE.length]), ['rev-parse', 'rev-parse', 'config', 'diff', 'ls-files']); // the word after the safe ones
   fs.appendFileSync(path.join(s.repo, 'a.txt'), `leaked ${s.token}\n`);
   assert.equal(s.check('dirty', { cwd }), 'contaminated');
 });
@@ -785,4 +787,39 @@ test('WSL.m a cwd on the share that no longer exists is a failed repo discovery,
     assert.equal(s.check(id, { cwd: share('gone-cwd'), files }), 'could-not-check', id);
     assert.equal(s.logLines().at(-1).reason, 'git repo discovery failed', id);
   }
+});
+
+// The verdict of a run that edited one file.
+const afterEdit = (s, id, cwd, file) => {
+  const row = (file) => `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: file } }] } })}\n`;
+  const r = s.run(s.input({ cwd, agent_id: id, agent_transcript_path: s.write(`${id}.jsonl`, row(file)) }));
+  assert.equal(r.status, 0, r.stderr);
+  return s.verdict(id).verdict;
+};
+
+test('the check of a run in a repository that configures commands runs none of them, nor does one of the bare folder a clone carries', (t) => {
+  const s = setup(t);
+  const repo = plant(planRepo(path.join(s.dir, 'planted')));
+  edit(repo.dir);
+  repo.ran();
+  assert.equal(afterEdit(s, 'p1', repo.dir, `${repo.dir}/a.txt`), 'clean', JSON.stringify(s.logLines()));
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
+  const nested = nestedBare(fs.mkdtempSync(path.join(s.dir, 'nested-')));
+  edit(nested.lib);
+  nested.ran();
+  assert.equal(afterEdit(s, 'n1', nested.dir, `${nested.lib}/a.txt`), 'could-not-check');
+  assert.ok(!nested.ran(), 'the bare folder of the clone ran its command');
+  control(nested, nested.lib);
+});
+
+test('a filter that cannot be turned off leaves the run unchecked, never clean', (t) => {
+  const s = setup(t);
+  const repo = plantNamed(planRepo(path.join(s.dir, 'named')));
+  edit(repo.dir);
+  repo.ran();
+  assert.equal(afterEdit(s, 'f1', repo.dir, `${repo.dir}/a.txt`), 'could-not-check');
+  assert.equal(s.logLines().at(-1).reason, 'git diff failed');
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
 });

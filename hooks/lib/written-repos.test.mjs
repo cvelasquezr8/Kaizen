@@ -26,7 +26,8 @@ function makeRepo(dir, name) {
 const tool = (name, input) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name, input }] } }) + '\n';
 
 test('NO_DAEMON keeps the file-system monitor off', () => {
-  assert.deepEqual(NO_DAEMON, ['-c', 'core.fsmonitor=false']);
+  const off = ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'hook.post-index-change.enabled=false', 'log.showSignature=false', 'safe.bareRepository=explicit'];
+  assert.deepEqual(NO_DAEMON, off.flatMap((option) => ['-c', option]));
 });
 
 test('sameDir folds case on Windows only', () => {
@@ -220,7 +221,7 @@ test('git inside WSL is told to fetch nothing through WSLENV, which keeps what t
   const held = process.env.WSLENV;
   t.after(() => { if (held === undefined) delete process.env.WSLENV; else process.env.WSLENV = held; });
   const seen = (env) => JSON.parse(git(`//wsl.localhost/${DISTRO}/home/Me`, ['status'], { timeout: TIMEOUT, ...(env && { env }) }).stdout);
-  const words = ['-d', DISTRO, '--exec', 'git', '-C', '/home/Me', ...NO_DAEMON, 'status'];
+  const words = ['-d', DISTRO, '--exec', 'git', '-C', '/home/Me', ...NO_DAEMON, 'status', '--ignore-submodules=dirty'];
   delete process.env.WSLENV;
   assert.deepEqual(seen(), ['1', 'GIT_NO_LAZY_FETCH', words]);
   process.env.WSLENV = 'KEPT/p:OTHER';

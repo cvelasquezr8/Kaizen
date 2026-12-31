@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeShare } from './fixtures/fake-share.mjs';
+import { control, edit, makeRepo as planRepo, nestedBare, plant, plantNamed } from './fixtures/planted.mjs';
 
 const hook = fileURLToPath(new URL('./worker-report.mjs', import.meta.url));
 const fixture = (name) => fs.readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)), 'utf8');
@@ -893,4 +894,37 @@ test('build lines: an unreadable guards.json asks nothing, an unknown rule name 
     fs.chmodSync(stateFile, 0o666);
     assert.equal(s.decisions().length, marked);
   }
+});
+
+// What the hook says about a run that edited one file and claims it.
+const attested = (s, name, cwd, file) => {
+  const r = s.run(s.input({ cwd, agent_transcript_path: s.transcript({ name: `${name}.jsonl`, files: [file] }), last_assistant_message: report({ files_changed: `${file} - edited` }) }));
+  assert.equal(r.status, 0, r.stderr);
+  return s.last().attest;
+};
+
+test('the report of a run in a repository that configures commands runs none of them, nor does one of the bare folder a clone carries', (t) => {
+  const s = setup(t);
+  const repo = plant(planRepo(path.join(s.dir, 'planted')));
+  edit(repo.dir);
+  repo.ran();
+  assert.equal(attested(s, 'planted', repo.dir, `${repo.dir}/a.txt`), 'ok', JSON.stringify(s.last()));
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
+  const nested = nestedBare(fs.mkdtempSync(path.join(s.dir, 'nested-')));
+  edit(nested.lib);
+  nested.ran();
+  assert.equal(attested(s, 'nested', nested.dir, `${nested.lib}/a.txt`), 'could-not-check');
+  assert.ok(!nested.ran(), 'the bare folder of the clone ran its command');
+  control(nested, nested.lib);
+});
+
+test('a filter that cannot be turned off leaves the report unchecked, never attested', (t) => {
+  const s = setup(t);
+  const repo = plantNamed(planRepo(path.join(s.dir, 'named')));
+  edit(repo.dir);
+  repo.ran();
+  assert.equal(attested(s, 'named', repo.dir, `${repo.dir}/a.txt`), 'could-not-check');
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
 });

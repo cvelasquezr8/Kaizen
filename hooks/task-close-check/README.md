@@ -106,6 +106,6 @@ The rules of `session-rules.mjs` ask a session with an item what it owes when it
 - A fact that is missing or has another shape, and a usage reading that is old, ask nothing. Entries of subagents and entries copied from another session are not read.
 - A rule that fails is one line, `task-close-check: session rule <rule> failed...`, and adds no refusal. A `guards.json` that cannot be used is one line, `task-close-check: session rules not run: <why>`, and no rule is asked.
 - Not asked: with `KAIZEN_COMPLIANCE=off`, in a worker pane (`KAIZEN_ROLE=worker`), with `stop_hook_active` or with an unreadable transcript.
-- `node hooks/task-close-check/session-rules.mjs --modes <guard home>...` prints the mode of each rule in each home, then `MODES OK <homes>: <a> enforce, <b> log` when the entry of every home names all five and no other, else `MODES FAIL <why>` and exit 1.
+- `node hooks/task-close-check/session-rules.mjs --modes <guard home>...` prints the mode of each rule in each home, then `MODES OK <homes>: <a> enforce, <b> log` when the entry of every home names all five and no other, else `MODES FAIL <why>` and exit 1. A rule whose mode is not the shipped one also fails, as `not as shipped <rule> <mode>`.
 
 Test: `node --test hooks/task-close-check/task-close-check.test.mjs hooks/task-close-check/close-rules.test.mjs hooks/task-close-check/session-rules.test.mjs`.

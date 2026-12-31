@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { control, edit, makeRepo, nestedBare, plant, plantNamed, setup } from '../worker-report/fixtures/planted.mjs';
 
 // A test run inside a worker pane must not turn the worker rule on for the guards it spawns.
 for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR']) delete process.env[k];
@@ -198,7 +199,7 @@ test('--git-dir and --work-tree (= and space forms) aim every git call at the ot
   assert.equal(problem(await send(`git --git-dir=.git --work-tree=. commit -m "feat: x"`, { cwd: rel }), 'deny', 'diff-secret-token'), '', 'relative paths follow the command folder');
 });
 
-test('a commit costs at most 2 git processes, 3 with -a or a path (one read of the repo state, one diff per scope)', async () => {
+test('a commit costs at most 2 git processes, 4 with -a or a path (one read of the repo state, one diff per scope, the filters)', async () => {
   const count = async (cmd, cwd) => {
     const trace = path.join(root, `trace-${++made}.txt`);
     const r = await send(cmd, { cwd, env: { GIT_TRACE: trace } });
@@ -207,8 +208,8 @@ test('a commit costs at most 2 git processes, 3 with -a or a path (one read of t
   };
   const dirty = mkRepo({ modified: { 'a.txt': 'two\n' }, staged: { 'c.txt': 'x\n' } });
   assert.ok(await count('git commit -m "feat: x"', dirty) <= 2, 'staged only');
-  assert.ok(await count('git commit -am "feat: x"', dirty) <= 3, 'with -a');
-  assert.ok(await count('git commit a.txt -m "feat: x"', dirty) <= 3, 'with a path');
+  assert.ok(await count('git commit -am "feat: x"', dirty) <= 4, 'with -a');
+  assert.ok(await count('git commit a.txt -m "feat: x"', dirty) <= 4, 'with a path');
 });
 
 test('the first commit of a repository (no HEAD yet) on a protected branch is denied; on a feature branch it is not', async () => {
@@ -1673,4 +1674,91 @@ test('main thread: a commit in a repository of the temp folder is not judged, on
   assert.deepEqual(laneLines(only), []);
   const both = await laneSend([READ], { mode: 'log', approved: null, extra: { tool_input: { command: `git -C ${q(copy)} commit -m "feat: x" && git -C ${q(REPO)} commit -m "feat: y"` } } });
   assert.deepEqual(laneLines(both), ['lane would-deny']);
+});
+
+// ---- the commands a repository configures, and the size of what is read ----
+// A repository of its own, approved alone, with a scratch user home for the guard.
+const planted = () => {
+  const at = fs.mkdtempSync(path.join(root, 'planted-'));
+  const repo = makeRepo(path.join(at, 'repo'));
+  return { repo, at, opts: { cwd: repo.dir, approved: [{ repo: repo.dir, branch: 'feat/x', plan: 'plan.md', until: '2999-12-31' }], env: { HOME: at, USERPROFILE: at } } };
+};
+
+test('a commit in a repository that configures commands runs none of them, nor does one in the bare folder a clone carries', async () => {
+  const { repo, at, opts } = planted();
+  plant(repo);
+  edit(repo.dir);
+  repo.ran();
+  assert.equal(silent(await send('git commit -am "feat: x"', opts)), '');
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
+  const nested = nestedBare(fs.mkdtempSync(path.join(root, 'nested-')));
+  edit(nested.lib);
+  nested.ran();
+  refused(await send('git commit -am "feat: x"', { ...opts, cwd: nested.lib }), /cannot use bare repository/, REFUSED.top, at);
+  assert.ok(!nested.ran(), 'the bare folder of the clone ran its command');
+  control(nested, nested.lib);
+});
+
+test('a filter that cannot be turned off refuses a commit that reads the work tree, and not one of the index alone', async () => {
+  const { repo, opts } = planted();
+  plantNamed(repo);
+  fs.writeFileSync(`${repo.dir}/c.txt`, 'new\n');
+  setup(repo.dir, 'add', 'c.txt');
+  edit(repo.dir);
+  repo.ran();
+  assert.equal(silent(await send('git commit -m "feat: x"', opts)), '');
+  for (const command of ['git commit -am "feat: x"', 'git commit a.txt -m "feat: x"']) refused(await send(command, opts), /git diff failed: fatal: the filter "a=b" of this repository cannot be turned off/, REFUSED.git, command);
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
+});
+
+// What git prints for the diff of the index of a repository, in bytes: the guard reads at most KAIZEN_GUARD_MAX_BUFFER of it in a test.
+const large = () => {
+  const repo = mkRepo({ staged: { 'big.txt': 'a line of the large file\n'.repeat(800), '.env': 'A=1\n' } });
+  const size = Buffer.byteLength(git(repo, 'diff', '--ignore-submodules=dirty', '--submodule=short', '--cached', '--no-ext-diff', '--no-textconv', '-U0', '--raw', '-z', '--patch', '--diff-filter=d'));
+  return { repo, size };
+};
+const limit = (bytes) => ({ KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_MAX_BUFFER: String(bytes) });
+const TOO_LARGE = /^the diff is too large to be read: split the commit into smaller ones; one file that is too large alone is committed by the owner\./;
+
+test('too large: a commit whose diff is over the limit is refused, and the guard ends well', async () => {
+  const { repo, size } = large();
+  refused(await send('git commit -m "feat: x"', { cwd: repo, env: limit(size - 1) }), TOO_LARGE, 'the diff is too large to be read', 'over');
+});
+
+test('too large: a diff just under the limit is read as today, and the limit is lowered only in a test', async () => {
+  const { repo, size } = large();
+  assert.equal(problem(await send('git commit -m "feat: x"', { cwd: repo, env: limit(size) }), 'deny', 'staged-sensitive'), '');
+  assert.equal(problem(await send('git commit -m "feat: x"', { cwd: repo, env: { KAIZEN_GUARD_MAX_BUFFER: '1' } }), 'deny', 'staged-sensitive'), '');
+});
+
+test('too large: the same refusal for a commit run in WSL', async () => {
+  const { repo, size } = large();
+  refused(await wslSend(`${WSL} -C ${lx(repo)} commit -m "feat: x"`, { env: limit(size - 1) }), TOO_LARGE, 'the diff is too large to be read', 'wsl');
+});
+
+test('too large: a git that cannot start is still an infrastructure failure', async () => {
+  const noGit = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'path'));
+  const r = await send('git commit -m "feat: x"', { env: { ...noGit, PATH: root, ...limit(1) } });
+  assert.deepEqual([r.status, r.stdout], [1, '']);
+  assert.match(r.stderr, /^commit-guard: git rev-parse could not run/);
+});
+
+test('[wsl] a commit costs 2 git calls there, 4 with -a, and WSL is told to fetch nothing', async () => {
+  const told = path.join(root, 'told.log');
+  const seen = path.join(root, 'told-wsl.mjs');
+  fs.writeFileSync(seen, `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(told)}, JSON.stringify([process.env.GIT_NO_LAZY_FETCH, process.env.WSLENV]) + '\\n');
+await import(${JSON.stringify(pathToFileURL(fakeWsl).href)});
+`);
+  const repo = mkRepo({ modified: { 'a.txt': 'two\n' }, staged: { 'c.txt': 'x\n' } });
+  for (const [command, calls] of [['commit -m "feat: x"', 2], ['commit -am "feat: x"', 4]]) {
+    fs.writeFileSync(told, '');
+    fs.writeFileSync(wslLog, '');
+    const r = await send(`${WSL} -C ${lx(repo)} ${command}`, { approved: [{ repo: unc(repo), branch: 'feat/x', plan: 'plan.md', until: '2999-12-31' }], env: { KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_WSL: seen, WSLENV: 'KEPT/p' } });
+    assert.equal(silent(r), '', command);
+    assert.equal(wslCalls().filter((c) => c.argv[0] === 'git').length, calls, command);
+    for (const line of fs.readFileSync(told, 'utf8').split('\n').filter(Boolean)) assert.deepEqual(JSON.parse(line), ['1', 'KEPT/p:GIT_NO_LAZY_FETCH'], command);
+  }
 });

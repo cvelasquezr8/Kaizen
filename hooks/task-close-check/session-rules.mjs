@@ -952,7 +952,7 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
 }
 
 // One line for each home with the mode of each rule, then the verdict: OK when the entry of every home names every rule of
-// DEFAULTS and no other. Returns the exit code.
+// DEFAULTS and no other, and each rule has the mode it is shipped with, which is that of DEFAULTS. Returns the exit code.
 function main([flag, ...homes]) {
   if (flag !== '--modes' || !homes.length || homes.includes('')) {
     console.error('usage: node session-rules.mjs --modes <guard home>...');
@@ -976,6 +976,7 @@ function main([flag, ...homes]) {
       if (!entry) wrong.push(`${shown}: no ${ENTRY} entry`);
       else if (left.length) wrong.push(`${shown}: leaves out ${left.join(', ')}`);
       if (unknown.length) wrong.push(`${shown}: unknown ${unknown.join(', ')}`);
+      for (const name of names) if (modeOf(name) !== DEFAULTS[name]) wrong.push(`${shown}: not as shipped ${name} ${modeOf(name)}`);
     } catch (err) {
       wrong.push(`${shown}: ${whyOf(err)}`);
     }

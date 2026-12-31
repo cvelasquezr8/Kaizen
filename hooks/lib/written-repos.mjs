@@ -4,15 +4,17 @@
 // A folder on the WSL share is the exception: Windows git refuses the repos there (dubious ownership), so git runs inside that
 // distribution, `wsl -d <distro> --exec git -C <Linux folder> ...`, and no git configuration is changed. A given bin runs as given.
 // KAIZEN_GUARD_WSL=<node script> (tests only, read only with KAIZEN_GUARD_TEST=1) runs `node <script> <same wsl arguments>` instead of wsl.
-// Git is told to fetch nothing that a partial clone lacks, as a fetch runs what the repo configures; inside WSL too.
+// Git is started so that it runs nothing the repo configures (safe-git.mjs); inside WSL too.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { SAFE, SAFE_ENV, safeArgs, wslEnv } from './safe-git.mjs';
 
 const WRITERS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
 // A repo that is not the agent's own must not get a file-system monitor daemon started in it: it would outlive the check and lock the folder.
-export const NO_DAEMON = ['-c', 'core.fsmonitor=false'];
+// Nor may git run anything else the repo configures (safe-git.mjs).
+export const NO_DAEMON = SAFE;
 export const sameDir = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
 
 // What a folder on the WSL share (`\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`, either slash, also behind `\\?\UNC\`) is to Linux.
@@ -36,20 +38,22 @@ export function pathKey(p) {
 }
 
 // The one place that decides how git is started for a folder.
-export function git(cwd, args, { timeout, bin, ...extra } = {}) {
+export function git(cwd, args, options = {}) {
+  // The question about the filters gives its answer here, whatever the caller does with that of its own command.
+  const { failed, args: safe } = safeArgs(args, (ask) => start(cwd, ask, { ...options, stdio: undefined, encoding: 'utf8' }));
+  return failed ?? start(cwd, safe, options);
+}
+function start(cwd, args, { timeout, bin, ...extra } = {}) {
   const wsl = bin ? null : wslPath(cwd);
   const env = extra.env ?? process.env;
-  const options = { encoding: 'utf8', timeout, ...extra, env: { ...env, GIT_NO_LAZY_FETCH: '1' } };
+  const options = { encoding: 'utf8', timeout, ...extra, env: { ...env, ...SAFE_ENV } };
   if (!wsl) {
     const [program, ...first] = bin ?? ['git'];
     return spawnSync(program, [...first, ...NO_DAEMON, ...args], { cwd, ...options });
   }
   if (wsl.unmapped) return { error: new Error('no Linux folder for this share path'), status: null, stdout: '', stderr: '' };
   const script = process.env.KAIZEN_GUARD_TEST === '1' ? process.env.KAIZEN_GUARD_WSL : undefined;
-  // A variable of a Windows process reaches Linux only when WSLENV names it, which leaves the words given to wsl as they are. The
-  // names it held stay; this one is named once and with no flag, as a flag may keep it on this side.
-  const names = (env.WSLENV ?? '').split(':').filter((name) => name && name.split('/')[0] !== 'GIT_NO_LAZY_FETCH');
-  options.env.WSLENV = [...names, 'GIT_NO_LAZY_FETCH'].join(':');
+  options.env.WSLENV = wslEnv(env.WSLENV); // named there, and not in the words given to wsl, which stay as they are
   const r = spawnSync(script ? process.execPath : 'wsl', [...(script ? [script] : []), '-d', wsl.distro, '--exec', 'git', '-C', wsl.dir, ...NO_DAEMON, ...args], options);
   // A Linux program exits with 0 to 255; wsl's own failure (-1, read as 4294967295) is no answer from git.
   if (!r.error && r.status > 255) r.error = new Error('wsl failed');
