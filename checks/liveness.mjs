@@ -10,11 +10,13 @@
 //      evidence, a run in the same session after the event and before the next one); each run covers one trigger.
 //   R2 no trigger event: LIVE only when the last run is at most maxAgeDays old (day granularity), else DORMANT.
 //   R3 any recorded failure in the window (guard-budget deny, hook failed or timed out, could-not-check) is BROKEN. A hook
-//      time-out is none when a run log holds a line of that hook for the same session and call, written from the call up to
-//      15 s after it: the hook had answered and the harness counted it late. The line of the component, whatever its state,
-//      and the summary count those calls. A tripwire could-not-check that only says the cwd is not in a git repo is not a
-//      failure either: the live line of the component and the summary count those runs, and such a row settles an earlier
-//      no-verdict of its agent.
+//      time-out is none when the run logs show that the hooks of its call answered in time and the harness counted it late:
+//      the call has an id, the named hook has a final line for it, no hook has two, and every final line of the call was
+//      written from the call up to 15 s after it with an ms of at most 15 s. A final line is any run line of the call but the
+//      queue lines of memcheck-hook that are no answer (waiting, released, release-failed). The line of the component,
+//      whatever its state, and the summary count those calls. A tripwire could-not-check that only says the cwd is not in a
+//      git repo is not a failure either: the live line of the component and the summary count those runs, and such a row
+//      settles an earlier no-verdict of its agent.
 //   R4 UNKNOWN when evidence cannot be read or parsed, the map entry is missing or the hook number cannot be mapped;
 //      a missing projects folder is not that: it means no transcripts yet (the summary says so).
 //   R5 precedence UNKNOWN, BROKEN, DORMANT, LIVE.   R6 an owner exception hides DORMANT, BROKEN or UNKNOWN until it expires.
@@ -76,9 +78,13 @@ import { profileHomes, projectsOf, scan } from './liveness-scan.mjs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DAY = 864e5;
 const GRACE_MS = 600e3; // the longest PreToolUse hook timeout: a call this young may still be waiting for its hooks
-// The shortest time limit a guard has had: a run line written this soon after its call was in time under any limit set in the
-// window, so a time-out reported for that call is the harness counting late.
+// The shortest time limit a guard has had: a hook that wrote its line this soon after its call, and ran no longer than this,
+// was in time under any limit set in the window. When every hook of the call was, its time-out is the harness counting late.
 const ANSWER_MS = 15e3;
+// The queue lines of memcheck-hook that are no answer: the one it writes before its wait, and those for a lease it gave back.
+const NO_ANSWER = new Set(['waiting', 'released', 'release-failed']);
+// A time-out that can still turn out answered: without an id its run lines cannot be told from those of another call.
+const timedOutCall = (e) => e.outcome === 'timed out' && typeof e.id === 'string' && e.id !== '';
 const HOOK_CMD = /kaizen[\\/]hooks[\\/]([\w-]+)[\\/]/;
 const BY_DESIGN = 'idle-by-design';
 const PASSING = new Set(['OK', 'IDLE', 'IDLE-BY-DESIGN', 'STALE-TRIGGER']); // no failure: never excepted, no owner task
@@ -178,13 +184,17 @@ function eachLine(file, fn) {
 }
 // Both run logs, which can hold a week of guard runs. Runs from the cutoff on are kept, per component and in columns, far
 // smaller than an object per line. An older line matters only as the first run of its component (evidenceSince, a run rotated
-// away) or as the run of a rejected call, so any other old line is skipped unparsed. Equal strings are stored once: one call
-// leaves a line per guard. Returns rows(component), the time of the first run of any component and the rejected calls logged.
+// away) or as the run of a rejected or timed-out call, so any other old line is skipped unparsed. Equal strings are stored once:
+// one call leaves a line per guard. Returns rows(component), the time of the first run of any component, the rejected calls
+// logged and linesOf(call), which holds more of each line but only for the calls in `timedOut`: the logs are far too long to
+// keep that for every line.
 // Every session a line names, however old, is taken out of `silent`, but by a line of the turns command: any session can run it.
-function readRuns(dir, cutoff, rejected, silent) {
+function readRuns(dir, cutoff, rejected, timedOut, silent) {
   const runs = new Map(); // component -> { time, session, id }
   const oldest = new Map(); // component -> its earliest run before the cutoff
   const logged = new Set();
+  const ofTimedOut = new Map([...timedOut].map((key) => [key, []])); // call -> { component, _t, ms, queue } per line
+  const wanted = (call) => rejected.has(call) || timedOut.has(call); // its old lines are read too
   const strings = new Map();
   const once = (v) => { if (typeof v !== 'string') return v; if (!strings.has(v)) strings.set(v, v); return strings.get(v); };
   let first = Infinity;
@@ -201,13 +211,14 @@ function readRuns(dir, cutoff, rejected, silent) {
     if (m) {
       if (m[3] !== 'turns') silent.delete(m[2]);
       const t = Date.parse(m[1]);
-      if (t < cutoff && oldest.get(m[3])?._t <= t && !rejected.has(`${m[2]}\0${m[4] ?? null}`)) return;
+      if (t < cutoff && oldest.get(m[3])?._t <= t && !wanted(`${m[2]}\0${m[4] ?? null}`)) return;
     }
     const r = parseLine(line, name, n);
     if (!r) return;
     if (r.component !== 'turns') silent.delete(r.session);
     const key = `${r.session}\0${r.toolUseId}`;
     if (rejected.has(key)) logged.add(key);
+    ofTimedOut.get(key)?.push({ component: r.component, _t: r._t, ms: r.ms, queue: r.queue });
     const run = { _t: r._t, session: once(r.session), id: once(r.toolUseId) };
     if (run._t >= cutoff) add(r.component, run); else if (!(oldest.get(r.component)?._t <= run._t)) oldest.set(r.component, run);
   });
@@ -216,7 +227,7 @@ function readRuns(dir, cutoff, rejected, silent) {
     const c = runs.get(component);
     return c ? c.time.map((t, i) => ({ _t: t, session: c.session[i], id: c.id[i] })) : [];
   };
-  return { rows, first, logged };
+  return { rows, first, logged, linesOf: (call) => ofTimedOut.get(call) ?? [] };
 }
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${path.basename(file)}: ${e.message}`); } };
 const listDir = (dir) => { try { return fs.readdirSync(dir); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`${path.basename(dir)}: ${e.message}`); } };
@@ -294,7 +305,8 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   const young = (e) => e.outcome === 'unknown' && now - Date.parse(e.time) < GRACE_MS;
   const unsure = new Set((scanned?.events ?? []).filter((e) => e.type === 'tool_use' && (e.outcome === 'rejected' || young(e))).map((e) => `${e.session}\0${e.id}`));
   const silent = new Set((scanned?.events ?? []).map((e) => e.session)); // every session, until a hook log names it
-  const runLogs = () => homes.map((dir, i) => sourceOf(i, `runs:${i}`, () => readRuns(logsOf(dir), sinceMs, unsure, silent)));
+  const timedOut = new Set((scanned?.events ?? []).filter((e) => e.type === 'hook_failure' && timedOutCall(e)).map((e) => `${e.session}\0${e.id}`));
+  const runLogs = () => homes.map((dir, i) => sourceOf(i, `runs:${i}`, () => readRuns(logsOf(dir), sinceMs, unsure, timedOut, silent)));
   // A log read line by line: the rows it holds and the error of each line that cannot be read.
   const lenient = (file, i = 0) => sourceOf(i, `readable:${file}`, () => { const bad = []; return { rows: readJsonl(file, bad), bad }; });
   const tripwireFile = path.join(home, '.kaizen', 'runs', 'tripwire.jsonl');
@@ -433,13 +445,23 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     const [type, name] = split(id);
     let unread = null;
     const part = (fn) => { try { fn(); } catch (e) { unread ??= e; } };
-    // A result is timed when the harness takes it, but the limit runs from the call, so only the hook's own run line says
-    // when it answered. A call that is not in the transcript, or a run log that cannot be read, proves no answer.
+    // A result is timed when the harness takes it, but the limit runs from the call, so only the run lines say when the hooks
+    // answered. The hook number is read with the settings of today, which may name another hook than the one that hung, so the
+    // named hook alone proves nothing: every hook of the call must have answered in time, each once, as two lines of one hook
+    // are two runs and one says nothing of the other. A clock set back can date a late line early, so its ms, which that
+    // clock does not measure, has to fit too. A call that is not in the transcript, or a run log that cannot be read, proves
+    // no answer.
     const answeredInTime = (e) => {
-      const called = calledAt().get(`${e.session}\0${e.id}`);
-      if (e.outcome !== 'timed out' || called === undefined) return false;
+      const call = `${e.session}\0${e.id}`;
+      const called = calledAt().get(call);
+      if (!timedOutCall(e) || called === undefined) return false;
+      const inTime = (r) => r._t >= called && r._t <= called + ANSWER_MS && typeof r.ms === 'number' && r.ms >= 0 && r.ms <= ANSWER_MS;
       let found = false;
-      part(() => { found = runLogs().some((l) => l.rows(name).some((r) => r.session === e.session && r.id === e.id && r._t >= called && r._t <= called + ANSWER_MS)); });
+      part(() => {
+        const final = runLogs().flatMap((l) => l.linesOf(call)).filter((r) => !NO_ANSWER.has(r.queue));
+        const hooks = new Set(final.map((r) => r.component));
+        found = hooks.has(name) && hooks.size === final.length && final.every(inTime);
+      });
       return found;
     };
     const readable = (file, i = 0) => {

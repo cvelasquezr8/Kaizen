@@ -160,10 +160,10 @@ const failedHook = (id, { ago = hours(2), outcome = 'timed out', session = S, ca
   use(id, 'Bash', { command: 'ls' }, ago, callSession),
   res(id, `PreToolUse:Bash hook error: [command hook 2]: ${outcome}; blocking because onFailure is "block"`, ago - 30000, { error: true, session }),
 ];
-// The run line a hook wrote `after` ms after that call.
-const answer = (after, { component = 'g1', id = 't1', session = S, ago = hours(2) } = {}) => run1(component, id, ago - after, session);
+// The run line a hook wrote `after` ms after that call. Its duration is 5 ms unless `fields` says otherwise.
+const answer = (after, { component = 'g1', id = 't1', session = S, ago = hours(2), ...fields } = {}) => ({ ...run1(component, id, ago - after, session), ...fields });
 // g2 has a run of its own, so only g1 is in question.
-const timedOut = (lines, { transcript = failedHook('t1'), guards, ...extra } = {}) => run(world({ logs: { runs: [run1('g2', 'zz', hours(2)), ...lines], guards }, transcripts: { [S]: transcript }, ...extra }));
+const timedOut = (lines, { transcript = failedHook('t1'), guards, runs1, ...extra } = {}) => run(world({ logs: { runs: [run1('g2', 'zz', hours(2)), ...lines], runs1, guards }, transcripts: { [S]: transcript }, ...extra }));
 const ONE_LATE = '1 time-out answered in time, counted late by the harness';
 const onThe = (ago) => dateOf(ago - 30000); // a failure is dated by its result
 const stillTimedOut = (ago = hours(2)) => `BROKEN liveness-hook:g1: "[command hook 2]: timed out" on ${onThe(ago)} (owner: none)`;
@@ -179,6 +179,9 @@ const assertBroken = (r, line = stillTimedOut()) => {
   assert.doesNotMatch(r.summary, /counted late/);
   assert.equal(r.ok, false);
 };
+// The same with memcheck-hook as the hook that the error names: its run lines carry what became of the call in the queue.
+const memcheckLine = (after, queue) => answer(after, { component: 'memcheck-hook', queue });
+const timedOutMemcheck = (lines) => timedOut(lines, { comps: ['hook:memcheck-hook', 'hook:g2'], pre: [['memcheck-hook', 'Bash'], ['g2', 'Read']], triggers: MAP({ 'hook:memcheck-hook': MAP()['hook:g1'] }) });
 
 test('late result: a time-out the hook had answered is no failure and is counted in the line and the summary', async () => {
   assertLate(await timedOut([answer(3000)]), 3000);
@@ -197,6 +200,8 @@ test('late result: a time-out the hook had answered is no failure and is counted
 test('late result: a run line at the call or exactly 15.0 s after it counts', async () => {
   assertLate(await timedOut([answer(0)]), 0);
   assertLate(await timedOut([answer(15000)]), 15000);
+  // Every hook of the call has one line, each at most 15.0 s after it with a duration of at most 15 s.
+  assertLate(await timedOut([answer(15000, { ms: 15000 }), answer(0, { component: 'g2', ms: 15000 })]), 15000);
 });
 
 test('late result: a run line 15.1 s after the call, or before it, does not count', async () => {
@@ -226,6 +231,14 @@ test('late result: with no run line, no call in the transcript or no readable ru
   const plain = await timedOut(torn);
   assert.match(lineOf(plain, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*runs\.jsonl line 3 is malformed/);
   assert.doesNotMatch([...plain.lines, plain.summary].join('\n'), /counted late/);
+  // memcheck-hook writes a line before it waits its turn. Its line with the outcome of the call is an answer.
+  for (const queue of ['admitted', 'denied', 'denied-elsewhere', 'open']) {
+    const r = await timedOutMemcheck([memcheckLine(100, 'waiting'), memcheckLine(3000, queue)]);
+    assert.match(lineOf(r, 'hook:memcheck-hook'), new RegExp(`^OK liveness-hook:memcheck-hook: live \\(last [\\d-]+\\); ${ONE_LATE}$`), queue);
+    assert.equal(r.ok, true);
+  }
+  // A line that is no answer neither counts as a second line of its hook nor makes the call late.
+  assertLate(await timedOut([answer(3000), memcheckLine(20000, 'released')]), 3000);
 });
 
 test('late result: a guard-budget deny of the answered call keeps the guard BROKEN', async () => {
@@ -249,6 +262,37 @@ test('late result: beside a real time-out the line names the real one and the la
   // An exception hides the failure, never the count.
   const excepted = await timedOut([answer(3000)], { transcript, exceptions: [{ component: 'hook:g1', owner: 'The owner wrote "fine for now"', expires: dateOf(-days(2)) }] });
   assert.equal(lineOf(excepted, 'hook:g1'), `EXCEPTION liveness-hook:g1: until ${dateOf(-days(2))}, "fine for now"; ${ONE_LATE} (owner: none)`);
+});
+
+test('late result: every hook of the call must have answered in time, else the time-out stays a failure', async () => {
+  // The number is read with the settings of today. After a change of the hook order it can name g1 while the hook that hung
+  // was g2, whose line then shows that it ran past the limit.
+  assertBroken(await timedOut([answer(3000), answer(20000, { component: 'g2', ms: 20000 })]));
+  // So does a line written too late by any other hook of the call, whatever its duration says and in either run log.
+  assertBroken(await timedOut([answer(3000), answer(20000, { component: 'memcheck-hook', queue: 'admitted' })]));
+  assertBroken(await timedOut([answer(3000)], { runs1: [answer(20000, { component: 'g2' })] }));
+  // After a clock set back a line written far past the limit can look early, but its duration comes from a clock that a
+  // change of the date does not move. With no usable duration the line proves nothing.
+  for (const ms of [18000, 15001, undefined, null, -1, '5']) assertBroken(await timedOut([answer(3000, { ms })]));
+  // A call with no id cannot be told from another.
+  for (const id of [null, '']) assertBroken(await timedOut([answer(3000, { id })], { transcript: failedHook(id) }));
+  // The hooks can run twice for one call, and the lines of one run say nothing of the other.
+  assertBroken(await timedOut([answer(3000), answer(4000)]));
+  assertBroken(await timedOut([answer(3000), answer(2000, { component: 'g2' }), answer(4000, { component: 'g2' })]));
+  // memcheck-hook writes a line before it waits its turn, and lines for the leases it gives back: none of them is an answer.
+  for (const queue of ['waiting', 'released', 'release-failed']) {
+    const r = await timedOutMemcheck([memcheckLine(100, queue)]);
+    assert.match(lineOf(r, 'hook:memcheck-hook'), /^BROKEN liveness-hook:memcheck-hook: "\[command hook 2\]: timed out" on /, queue);
+    assert.doesNotMatch(r.summary, /counted late/);
+  }
+  // A line older than the window is skipped unread, but not one of a timed-out call: a clock set back can date the line of
+  // the hung hook before a call that is still inside the window.
+  const ago = days(7) - 60000;
+  const transcript = failedHook('t1', { ago });
+  const lines = [run1('g2', 'ancient', days(8)), answer(3000, { ago })];
+  const without = await timedOut(lines, { transcript });
+  assert.equal(lineOf(without, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(ago - 3000)}); ${ONE_LATE}`);
+  assertBroken(await timedOut([...lines, answer(-120000, { component: 'g2', ago })], { transcript }), stillTimedOut(ago));
 });
 
 test('unreadable settings.json makes the settings-matched guards UNKNOWN', async () => {

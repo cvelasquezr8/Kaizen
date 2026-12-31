@@ -53,6 +53,7 @@ Its `project-store` line reads the store of the hooks, scripts and skills of one
 - An unanswered call with no run line is a trigger only once it is 600 s old: before that its hooks may still be waiting.
 - Reading a skill's own `skills/<name>/SKILL.md` is not counted as use, because a session that audits or cites a skill reads it too: the line only ends in `(read D)`, not shown for a transcript that reads four or more skills or edits any file of one.
 - The default and the `.claude-worker` profiles are read and merged (the scan too, without `--projects`); two are named in the summary. A hook failure or matcher follows the settings of the profile that produced it; for a session found in both, its triggers and failures take the stricter of the two, log start included (`profile ambiguous`); wiring, exceptions and owners follow the default one. Evidence matched by session and time (a request and its skill call, a launch and its run) is accepted from either copy of such a session, so a session copied into the other profile and continued there can cover a trigger that one copy alone would leave open.
+- A hook time-out is no failure when the run logs show that every hook of its call answered within 15 s: the component line and the summary count it as answered in time and counted late by the harness. A hook that hangs after it wrote its line is counted there too and is not seen as a failure.
 
 ## Environment overrides
 - `KAIZEN_ROOT`: repo root (default: parent of `checks/`). Use it to test a copy.
