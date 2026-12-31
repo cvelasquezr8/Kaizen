@@ -2064,3 +2064,124 @@ test('owner words: a quoted allow line passes the repeat limit and the ceiling, 
     }
   }
 });
+
+// ---- the two machine safety rules record and stop nothing. No text below is run: no named pipe is made, no busy loop is started ----
+const PIPE = 'wsl -d Ubuntu --exec mkfifo /tmp/p';
+const EMPTY_LOOP = 'const e=Date.now()+50000;while(Date.now()<e);';
+// a script, written and run by the same call, that hands `code` to child processes with -e
+const loadScript = (code = EMPTY_LOOP, after = '') => [
+  "import { spawn } from 'node:child_process'; import os from 'node:os';",
+  `const kids = [...Array(8)].map(() => spawn(process.execPath, ['-e', '${code}']));`,
+  after,
+].join('\n');
+const WRITTEN = {
+  Bash: (body) => `cat > load.mjs <<'EOF'\n${body}\nEOF\nnode load.mjs`,
+  PowerShell: (body) => `@'\n${body}\n'@ | Set-Content load.mjs\nnode load.mjs`,
+};
+const rowsIn = (log) => log.map((l) => [l.guard, l.rule, l.verdict]);
+const recordedOnly = async (command, rule, opts) => {
+  const r = await send(command, opts);
+  const label = `${opts?.tool ?? 'Bash'} ${opts?.mode ?? 'enforce'} ${command.slice(0, 120)}`;
+  assert.deepEqual([r.status, r.stdout, rowsIn(r.log)], [0, '', [['danger-guard', rule, 'would-deny']]], `${label} ${r.stderr}`);
+  assert.doesNotMatch(JSON.stringify(r.log), /\/tmp\/p|Date\.now/, `no command text in the log: ${label}`);
+};
+const unrecorded = async (command, opts) => {
+  const r = await send(command, opts);
+  assert.deepEqual([r.status, r.stdout, rowsIn(r.log)], [0, '', []], `${opts?.tool ?? 'Bash'} ${command} ${r.stderr}`);
+};
+
+test('machine safety: a named pipe made in wsl is recorded as would-deny and passes, in both shells, also in enforce', async () => {
+  for (const tool of ['Bash', 'PowerShell']) {
+    for (const mode of ['log', 'enforce']) await recordedOnly(PIPE, 'wsl-pipe', { tool, mode });
+  }
+});
+
+test('machine safety: an empty loop handed to child processes is recorded and passes; lowering each child leaves no record', async () => {
+  const lowered = 'for (const k of kids) os.setPriority(k.pid, os.constants.priority.PRIORITY_LOW);';
+  for (const tool of ['Bash', 'PowerShell']) {
+    for (const mode of ['log', 'enforce']) {
+      await recordedOnly(WRITTEN[tool](loadScript()), 'busy-children', { tool, mode });
+      await unrecorded(WRITTEN[tool](loadScript(EMPTY_LOOP, lowered)), { tool, mode });
+    }
+  }
+});
+
+test('machine safety: the harmless forms leave no record', async () => {
+  // the nearest harmful forms are recorded, so the silence below is not the silence of rules that are not there
+  await recordedOnly(PIPE, 'wsl-pipe');
+  await recordedOnly(WRITTEN.Bash(loadScript()), 'busy-children');
+  const SPAWNED = "spawn(process.execPath,['-e','while(true){}'])";
+  const harmless = [
+    'grep -rn "wsl -d Ubuntu --exec mkfifo" docs',
+    'rg "wsl.*mk(fifo|nod)" .',
+    `grep -rn "${SPAWNED}" .`,
+    'mkfifo /tmp/p && ls /tmp',
+    `cat > note.md <<'EOF'\nNever run ${PIPE}, nor ${SPAWNED}.\nEOF`,
+    "echo 'wsl mkfifo /tmp/p' > note.txt",
+    WRITTEN.Bash(loadScript('let n=0;const e=Date.now()+5000;while(Date.now()<e){n++}')),
+    'node -e "const e=Date.now()+5000;while(Date.now()<e);"',
+    'node -e "const {Worker}=require(\'worker_threads\');new Worker(\'while(true){}\',{eval:true})"',
+  ];
+  for (const command of harmless) await unrecorded(command);
+});
+
+test('machine safety: 21 recorded calls in a session leave a reset-hard refusal a refusal, and its allow line is taken', async () => {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } } }));
+  const inSession = (command) => send(command, {
+    env: { KAIZEN_GUARD_HOME: home },
+    raw: { hook_event_name: 'PreToolUse', session_id: 'machine-21', cwd: R, tool_name: 'Bash', tool_input: { command }, scratchpad_dir: S },
+  });
+  const loaded = WRITTEN.Bash(loadScript());
+  for (let i = 0; i < 21; i++) { // more than the ceiling of a session
+    const r = await inSession(i % 2 ? loaded : PIPE);
+    assert.deepEqual([r.status, r.stdout], [0, ''], `call ${i + 1}: ${r.stderr}`);
+  }
+  const denied = await inSession('git reset --hard');
+  assert.equal(denied.decision?.permissionDecision, 'deny', 'a refusal, not the ask of the ceiling');
+  const allowed = await inSession('# kaizen-allow reset-hard: the owner said "throwaway work"\ngit reset --hard');
+  assert.deepEqual([allowed.status, allowed.stdout], [0, '']);
+  const rows = fs.readFileSync(path.join(home, 'logs', 'guards.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.deepEqual(rows.map((l) => `${l.rule} ${l.verdict}`), [
+    ...Array.from({ length: 21 }, (_, i) => `${i % 2 ? 'busy-children' : 'wsl-pipe'} would-deny`),
+    'reset-hard deny', 'reset-hard allow',
+  ]);
+});
+
+test('machine safety: a command over 65,536 characters is not read by the two rules, whoever calls, in both shells', async () => {
+  const MAX = 64 * 1024;
+  const padded = (call, length) => `${call}\n#`.padEnd(length, 'x');
+  for (const tool of ['Bash', 'PowerShell']) {
+    for (const [call, rule] of [[PIPE, 'wsl-pipe'], [WRITTEN[tool](loadScript()), 'busy-children']]) {
+      await recordedOnly(padded(call, MAX), rule, { tool });
+      await recordedOnly(call, rule, { tool, agent: 'worker' });
+      await unrecorded(padded(call, MAX + 1), { tool });
+    }
+  }
+});
+
+test('machine safety: a refusal stands however late the two rules end', async () => {
+  // nested substitutions around a long text: it is read again at each level. The last line holds the words both rules look for first.
+  const head = `git reset --hard\n${'bash <<< x -c "eval $('.repeat(4)}`;
+  const tail = `${')"'.repeat(4)}\n# wsl mkfifo while -e`;
+  const room = 8192 - head.length - tail.length;
+  const command = head + 'a;'.repeat(Math.floor(room / 2)) + ' '.repeat(room % 2) + tail;
+  assert.equal(command.length, 8192);
+  // a budget of 1 ms is over before the first rule is asked, as if the two rules had used it all
+  assert.equal(problem(await send(command, { env: { KAIZEN_GUARD_BUDGET_MS: '1' } }), 'deny', 'reset-hard'), '');
+});
+
+test('machine safety: a call that another rule flags too is answered as without the shape, and a call with no command text is let through', async () => {
+  for (const [command, verdict, rule] of [['git reset --hard', 'deny', 'reset-hard'], ['sudo ls', 'ask', 'unknown-command']]) {
+    const alone = await send(command);
+    for (const text of [`${PIPE}\n${command}`, `${command}\n${PIPE}`]) {
+      const mixed = await send(text);
+      assert.equal(problem(mixed, verdict, rule), '', text);
+      assert.deepEqual([mixed.stdout, rowsIn(mixed.log)], [alone.stdout, [['danger-guard', 'wsl-pipe', 'would-deny'], ...rowsIn(alone.log)]], text);
+    }
+  }
+  for (const tool_input of [undefined, null, {}, { command: null }, { command: Array(70000).fill(1) }, { command: { length: 70000 } }]) {
+    const r = await send('', { raw: { hook_event_name: 'PreToolUse', session_id: 'no-command', cwd: R, tool_name: 'Bash', tool_input } });
+    assert.deepEqual([r.status, r.stdout, r.log], [0, '', []], JSON.stringify(tool_input)?.slice(0, 60));
+  }
+});

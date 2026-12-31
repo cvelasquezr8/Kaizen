@@ -12,6 +12,7 @@ import { normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { outsideSession } from '../lib/process-tree.mjs';
 import { inTemp, plainAbsolute } from '../lib/scratch.mjs';
 import { SAFE, SAFE_ENV, safeArgs } from '../lib/safe-git.mjs';
+import { machineRules } from './machine-safety.mjs';
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
 const SUBAGENT_GIT = new Set(['commit', 'push', 'merge', 'rebase', 'tag', 'reset']);
@@ -519,6 +520,14 @@ function analyze(ctx) {
   return found;
 }
 
+// The machine safety rules are not handed a command over 64 KB: nested substitutions around a long text make their reading take
+// longer than the guard has (the longest real call seen has about 55,000 characters). Every other rule reads it as always.
+const MACHINE_MAX = 64 * 1024;
+const recordOnly = machineRules.map((rule) => ({
+  ...rule,
+  check: (ctx) => (ctx.input.tool_input?.command?.length > MACHINE_MAX ? undefined : rule.check(ctx)),
+}));
+
 const memo = new WeakMap();
 const rules = [...NAMES, UNREADABLE].map((name) => ({
   name: name === UNREADABLE ? 'delete-unrecoverable' : name,
@@ -534,4 +543,4 @@ const rules = [...NAMES, UNREADABLE].map((name) => ({
   },
 }));
 
-runGuard({ name: 'danger-guard', rules });
+runGuard({ name: 'danger-guard', rules: [...rules, ...recordOnly] });
