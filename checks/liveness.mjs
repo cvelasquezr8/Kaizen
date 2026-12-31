@@ -43,8 +43,9 @@
 //      inside the log is still DORMANT (the newest one is named). No run log at all: no such rule.
 //   CLASS a map entry may carry class "idle-by-design" with a reason: BROKEN on a failure, live on a recorded use in
 //      the window, else IDLE-BY-DESIGN, never DORMANT. It is UNKNOWN, as without the class, when the entry is wrong
-//      (incomplete, an invalid setting), a hook's settings.json cannot be read, or a failure source cannot be fully read
-//      and no failure was kept. A class without a reason or an unknown class stops the check.
+//      (incomplete, an invalid setting), its jobs cannot load checks/schedule.mjs, a hook's settings.json cannot be read,
+//      or a failure source cannot be fully read and no failure was kept. A class without a reason or an unknown class
+//      stops the check.
 //   JOBS a map entry may name the daily jobs that run the component ("jobs": ["F63"]): a job that a line of the daily
 //      runner, in the run log of either profile, reports as ok or found is a run at the time of that line, beside what
 //      the evidence shows. A job line dated ahead by more than the clock allowance of checks/schedule.mjs is no run.
@@ -86,7 +87,8 @@ import { profileHomes, projectsOf, scan } from './liveness-scan.mjs';
 let schedule = null;
 let scheduleError = null;
 try { schedule = await import('./schedule.mjs'); } catch (e) { scheduleError = e; }
-// With no module there is no known clock allowance, so it is 0: a line dated ahead is no run.
+// With no module there is no known clock allowance, so it is 0: no prompt dated ahead counts for an older heartbeat.
+// Run lines read as before.
 const FUTURE = schedule?.FUTURE ?? 0;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -370,7 +372,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   // The daily jobs that run a component, as its map entry names them.
   const jobsOf = (spec) => {
     if (!Array.isArray(spec.jobs) || !spec.jobs.every((j) => typeof j === 'string')) throw mapError('jobs is not a list of job names');
-    const table = source('schedule', () => { if (scheduleError) throw scheduleError; return schedule.loadTable(); });
+    const table = source('schedule', () => { if (scheduleError) throw mapError(`checks/schedule.mjs cannot be loaded: ${scheduleError.message.split(/\r?\n/)[0]}`); return schedule.loadTable(); });
     const unknown = spec.jobs.find((j) => !Object.hasOwn(table, j));
     if (unknown !== undefined) throw mapError(`job ${JSON.stringify(unknown)} is not in checks/schedule.json`); // no line break reaches the report
     return spec.jobs;

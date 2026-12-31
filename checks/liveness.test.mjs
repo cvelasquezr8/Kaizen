@@ -2030,6 +2030,7 @@ function copyWith(how, triggers) {
   put(path.join(dir, 'liveness-triggers.json'), JSON.stringify(triggers));
   if (how === 'missing') fs.rmSync(path.join(dir, 'schedule.mjs'));
   if (how === 'syntax error') put(path.join(dir, 'schedule.mjs'), 'export const {;\n');
+  if (how === 'two-line error') put(path.join(dir, 'schedule.mjs'), "throw new Error('first line\\nsecond line');\n");
   return path.join(dir, 'liveness.mjs');
 }
 
@@ -2042,12 +2043,28 @@ test('daily job: with the schedule module missing or broken the command reports,
   assert.equal(whole.status, 0, whole.stdout + whole.stderr);
   const [doctor, mod] = whole.stdout.split('\n');
   assert.deepEqual([doctor, mod], [liveAt('check:doctor', days(2)), beatLive(JUST_OUTSIDE)]);
-  for (const [how, cause] of [['missing', 'Cannot find module .*schedule\\.mjs'], ['syntax error', 'Unexpected token']]) {
+  for (const [how, cause] of [['two-line error', 'first line \\(owner: none\\)$'], ['missing', 'Cannot find module .*schedule\\.mjs'], ['syntax error', 'Unexpected token']]) {
     const r = report(how);
     assert.equal(r.status, 1, r.stdout + r.stderr);
     const out = r.stdout.trim().split('\n');
-    assert.match(out[0], new RegExp(`^UNKNOWN liveness-check:doctor: ${cause}`), how);
+    assert.match(out[0], new RegExp(`^UNKNOWN liveness-check:doctor: checks/schedule\\.mjs cannot be loaded: ${cause}`), how);
     assert.equal(out[1], mod, how);
     assert.match(out[2], /^liveness: 1\/2 live, 0 dormant, 0 broken, 1 unknown \(\d+ ms\)$/, how);
   }
 });
+
+for (const [how, cause] of [['missing', 'Cannot find module .*schedule\\.mjs.*'], ['syntax error', 'Unexpected token.*']]) {
+  test(`daily job: idle-by-design does not excuse a schedule module that cannot be loaded (${how})`, () => {
+    const triggers = { 'check:doctor': JOB_MAP({ class: 'idle-by-design', reason: 'only when asked' })['check:doctor'] };
+    const w = world({ comps: ['check:doctor'], triggers });
+    const report = (form) => spawnSync(process.execPath, [copyWith(form, triggers), '--home', w.home, '--kaizen', w.kaizen], { encoding: 'utf8', env: { ...process.env, KAIZEN_ITEMS_ROOT: '' } });
+    const whole = report('whole');
+    assert.equal(whole.status, 0, whole.stdout + whole.stderr);
+    assert.equal(whole.stdout.split('\n')[0], 'IDLE-BY-DESIGN liveness-check:doctor: only when asked');
+    const r = report(how);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    const out = r.stdout.trim().split('\n');
+    assert.match(out[0], new RegExp(`^UNKNOWN liveness-check:doctor: checks/schedule\\.mjs cannot be loaded: ${cause} \\(owner: none\\)$`));
+    assert.equal(out.length, 2, r.stdout);
+  });
+}
