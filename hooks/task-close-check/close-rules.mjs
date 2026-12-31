@@ -548,12 +548,25 @@ function searchesMemory({ command, tool }) {
   }
 }
 
+// The first word after a program that is no option; an option before it may have its value in the next word.
+function verbOf(words) {
+  let i = 0;
+  while (words[i]?.startsWith('-')) i += words[i].includes('=') || words[i + 1] === 'save' ? 1 : 2;
+  return words[i];
+}
+
+// PowerShell keeps what a command answers in a variable written before it, joined to it or not.
+const KEPT = /^(?:\[[^\]\0]*\])?\$[\w:]+\0?\+?=\0?/;
+const RUNNER = /(?:^|[\\/])(?:node|rtk|timeout)(?:\.exe)?$/i;
+
 // The place of the last memory save of a call, on the scale of closedPlaces: the call, then the command in it; -1 with none. A
 // save that may not have run still counts, as one that is missed asks for a second one; only one behind `||` stands before
 // what it stands in for, and the last command of a call that failed saved nothing. call: { pos, failed }, and for a shell run
-// also { command, tool }.
-export function placeOfSave({ pos, failed, command, tool }) {
+// also { command, tool, budget }. A run that the spent budget leaves unread answers -1: the saves are read before the closes,
+// so no close is then read either, and nobody is asked for a save that was not looked at.
+export function placeOfSave({ pos, failed, command, tool, budget }) {
   if (command === undefined) return failed ? -1 : pos;
+  if (budget && !budget.take(command.length)) return -1;
   let commands;
   try {
     ({ commands } = parse(command, shellOf(tool)));
@@ -561,9 +574,10 @@ export function placeOfSave({ pos, failed, command, tool }) {
     return failed ? -1 : pos + 1;
   }
   // The program by its name or path, behind a runner, or a variable of the shell in a call that names it.
-  const saves = ({ name, argv }, nth) => {
-    const at = argv.findIndex((word) => /(?:^|[\\/])(?:engram(?:\.exe)?|memory-fallback\.mjs)$|^\$\{?\w+\}?$/i.test(word));
-    return (at === 0 || (at > 0 && ['node', 'rtk', 'timeout'].includes(name))) && argv.slice(at + 1).find((word) => !word.startsWith('-')) === 'save'
+  const saves = ({ argv }, nth) => {
+    const words = tool === 'PowerShell' ? argv.join('\0').replace(KEPT, '').split('\0') : argv;
+    const at = words.findIndex((word) => /(?:^|[\\/])(?:engram(?:\.exe)?|memory-fallback\.mjs)$|^\$\{?\w+\}?$/i.test(word));
+    return (at === 0 || (at > 0 && RUNNER.test(words[0]))) && verbOf(words.slice(at + 1)) === 'save'
       && !(failed && nth === commands.length - 1);
   };
   const last = commands.findLastIndex(saves);

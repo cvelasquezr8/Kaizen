@@ -944,16 +944,29 @@ async function rulesStep() {
     const steps = await import('../../tools/compliance/close-steps.mjs');
     // An escaped blank is read as a blank, so that an item name written that way is its name.
     const writes = shellRuns.filter((run) => !run.foreign).map((run) => ({ ...run, command: writingText(run.command, run.tool).replaceAll('\\ ', ' ') }));
+    // The readers of the rules `reports` and `memory-save`, under one budget. The saves first: a budget they spend leaves no
+    // close to read, so none is asked for a save that was not looked at. In their own try: the other rules go on when one fails.
+    const budget = steps.readingBudget();
+    const closedAt = new Map();
+    let savedAt = -1;
+    try {
+      savedAt = [...ownSaves.values()].reduce((last, call) => Math.max(last, placeOfSave({ ...call, budget })), -1);
+      for (const item of judged) {
+        closedAt.set(item.place, steps.closedPlaces({ ...item, runs: steps.runsOnBoardOf(shellRuns, item.place, itemNames, budget), start: ownStartedAt,
+          editedByOthers: (id, from, until) => item.othersTurned(from, until).has(id), budget }));
+      }
+    } catch (err) {
+      closedAt.clear();
+      console.error(`task-close-check: close rules reports and memory-save not run: ${err.code ?? err.name}`);
+    }
+    if (budget.spent) console.error('task-close-check: close rules reports and memory-save: the reading budget of this Stop was spent, so no close is claimed from what was left unread');
     const items = sessionItems.map((place) => {
       const item = judged.find((j) => j.place === place);
       if (!item) return place;
-      const closedAt = steps.closedPlaces({ ...item, runs: steps.runsOnBoardOf(shellRuns, place, itemNames), start: ownStartedAt,
-        editedByOthers: (id, from, until) => item.othersTurned(from, until).has(id) });
-      return { ...place, cols: item.cols, ledger: item.ledger, closed: closedOf(steps, item, writes), closedAt, edited: askedAfterEdit(place) };
+      return { ...place, cols: item.cols, ledger: item.ledger, closed: closedOf(steps, item, writes), closedAt: closedAt.get(place), edited: askedAfterEdit(place) };
     });
     const session = sessionFacts({
-      skillsUsed: ownSkills, startedAt: ownStartedAt, launches: [...launches.values()], memoryAnswers, cwd: input.cwd,
-      savedAt: [...ownSaves.values()].reduce((last, call) => Math.max(last, placeOfSave(call)), -1),
+      skillsUsed: ownSkills, startedAt: ownStartedAt, launches: [...launches.values()], memoryAnswers, cwd: input.cwd, savedAt,
       shellRuns: shellRuns.filter((run) => !run.foreign).map(({ command, cwd, tool }) => ({ command, cwd, tool })),
     });
     const { refusals: found, refused, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });

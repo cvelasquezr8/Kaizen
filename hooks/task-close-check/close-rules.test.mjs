@@ -1853,6 +1853,7 @@ test('audits: recheck is quiet for a task with no correction row', (t) => {
 
 // The rules of a task closed through the shell, of the shipped table too.
 const CLOSE_RULES = ['reports', 'memory-save'];
+const BUDGET_LINE = 'task-close-check: close rules reports and memory-save: the reading budget of this Stop was spent, so no close is claimed from what was left unread';
 const SAVED = toolUse('mcp__engram__mem_save', { title: 'x' });
 const writeDone = (id = 'T1') => `node board.mjs STATUS.md ${id} done`;
 const byShell = (w, command = writeDone(), { tool = 'Bash', ...extra } = {}) => toolUse(tool, { command }, { cwd: w.dir, timestamp: new Date().toISOString(), ...extra });
@@ -2096,9 +2097,25 @@ test('shell: a save is told in each form one is written in, and what only speaks
     'node /k/tools/memory-fallback/memory-fallback.mjs save --title x',
     'F="/k/memory-fallback.mjs"; node "$F" save --title x',
     'cd /k && engram save "x" "y"',
+    // An option before the verb, with its value apart or joined to it.
+    'engram --project x save a b',
+    'engram --project=x save a b',
+    'engram -v save a b',
+    'node /k/memory-fallback.mjs --dir /k/notes save --title x',
   ]) assert.equal(found(command), true, command);
-  for (const command of ['node C:/k/memory-fallback.mjs save --title x', '& "C:/bin/engram.exe" save a b']) assert.equal(found(command, 'PowerShell'), true, command);
   for (const command of [
+    'node C:/k/memory-fallback.mjs save --title x',
+    '& "C:/bin/engram.exe" save a b',
+    // A variable that keeps what the save answers.
+    '$r = engram save a b',
+    '$r=engram save a b',
+    '$r= engram --project x save a b',
+    '[string]$r = & "C:/bin/engram.exe" save a b',
+    '$script:r += node C:/k/memory-fallback.mjs save --title x',
+  ]) assert.equal(found(command, 'PowerShell'), true, command);
+  for (const command of ['$r = engram search export', '$r = "engram save"', '$r = echo engram save']) assert.equal(found(command, 'PowerShell'), false, command);
+  for (const command of [
+    'engram --project x search save-notes',
     'engram search export',
     'echo "engram save" >> notes.md',
     'echo "run memory-fallback.mjs save later"',
@@ -2187,6 +2204,68 @@ test('shell: the decision line names the transcript line of the write and its mi
   assert.deepEqual(lines.map((d) => [d.rule, d.line, d.minutes]), [['reports', 5, 6], ['memory-save', 5, 6]]);
   assert.ok(w.decisions().every((d) => CLOSE_RULES.includes(d.rule) || (!('line' in d) && !('minutes' in d))));
   assert.doesNotMatch(JSON.stringify(w.decisions()), /secret-note|board\.mjs/);
+});
+
+// Commands that run or name one written file many times, and rows that stand for thousands of keys.
+const crafted = () => {
+  const heredoc = (name, text) => `cat > ${name} <<'EOF'\n${text}\nEOF\n`;
+  const repeated = (unit, length) => unit.repeat(Math.floor(length / unit.length));
+  const upTo64K = (head, unit, tail = '') => head + repeated(unit, 64 * 1024 - head.length - tail.length) + tail;
+  const fifty = (each) => Array.from({ length: 50 }, (_, i) => each(i)).join('');
+  const data = heredoc('d', repeated('| T1 | done |\n', 32000));
+  const keys = Array.from({ length: 6900 }, (_, i) => `a${i}`).join();
+  return [
+    upTo64K(heredoc('x', `${fifty((i) => `writeFileSync(t${i},1);`)}// STATUS.md\n${repeated("a1='STATUS.md';", 30000)}`), 'node x\n'),
+    upTo64K(heredoc('x', `${fifty((i) => `writeFileSync(t${i},1);(t${i})=>1;`)}${repeated('f(a)+', 30000)}`), 'node x\n', '# STATUS.md'),
+    upTo64K(`${heredoc('x.mjs', "fs.writeFileSync('STATUS.md', t)")}${data}node x.mjs STATUS.md`, ' d'),
+    upTo64K(`${data}node board.mjs STATUS.md`, ' d'),
+    ...Array.from({ length: 100 }, (_, nth) => upTo64K(`cat > STATUS.md <<'EOF'\n{${keys},${nth},\n`, '|${|done|\n', 'EOF')),
+  ];
+};
+
+test('shell: crafted commands cost the Stop no refusal of the other rules, and the spent reading budget is said once', (t) => {
+  const w = shelled(t);
+  enforce(w, ['memory-search']);
+  const [edit] = w.closing(['T1']);
+  const calls = [edit, ...crafted().map((command) => byShell(w, command))];
+  const from = performance.now();
+  const r = w.stop({ calls });
+  const took = Math.round(performance.now() - from);
+  ran(r, 2);
+  const lines = stderrLines(r);
+  assert.ok(lines.includes(`${path.join(w.dir, 'STATUS.md')}: no mcp__engram__mem_save call after the last STATUS.md edit`), r.stderr.slice(0, 2000));
+  assert.ok(lines.includes(searchLine), r.stderr.slice(0, 2000));
+  assert.deepEqual(lines.filter((l) => l.includes('reading budget')), [BUDGET_LINE]);
+  assert.ok(took < 5000, `${took} ms`);
+});
+
+test('shell: a reader that fails claims nothing and takes no other rule with it', (t) => {
+  const w = shelled(t);
+  unreport(w);
+  enforce(w, [...CLOSE_RULES, 'memory-search']);
+  // The clock of the reading budget is the first thing the two readers ask for.
+  const preload = path.join(w.base, 'no-clock.mjs');
+  fs.writeFileSync(preload, "performance.now = () => { throw new RangeError('no clock'); };\n");
+  const r = w.stop({ calls: [byShell(w)], preload });
+  ran(r, 2);
+  assert.deepEqual(stderrLines(r), ['task-close-check: close rules reports and memory-save not run: RangeError', searchLine]);
+});
+
+test('shell: a copied edit counts from ten minutes before the close row to ten minutes after it', (t) => {
+  // The copy turned the row only in what its result says it changed: the text it wrote names no row of the board.
+  const copiedEdit = (w, timestamp) => [
+    toolUse('Edit', { file_path: path.join(w.dir, 'STATUS.md'), old_string: 'pending', new_string: 'done' }, { id: 'copy', timestamp, ...COPIED }),
+    line('user', [{ type: 'tool_result', tool_use_id: 'copy', content: 'ok' }], { ...COPIED, toolUseResult: { structuredPatch: [{ lines: [`-${row('T1', 'pending')}`, `+${row('T1')}`] }] } }),
+  ];
+  // The close row is half an hour old: the window is from 40 to 20 minutes ago.
+  for (const [minutes, counts] of [[45, false], [35, true], [25, true], [15, false]]) {
+    const w = shelled(t, { rows: [row('T1'), row('T2')], ledger: [closeAgo(30)] });
+    unreport(w);
+    enforce(w, CLOSE_RULES);
+    const calls = [byShell(w, writeDone(), { timestamp: minutesAgo(30) }), ...copiedEdit(w, minutesAgo(minutes))];
+    const r = w.stop({ started: minutesAgo(60), calls });
+    assert.equal(stderrLines(r).includes(reportsLine()), !counts, `${minutes} minutes ago: ${r.stderr}`);
+  }
 });
 
 // The close steps, the other rules and the closer mode take a close as before: however long after or before its close row,

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { approvalCommand, approvalLines, approvedByShell, closeLines, closedByShell, closedBySession, closedPlaces, commandsOfItem, docsDue, hookLines, olderClose, passed, readsOnly, rowsWritten, runsOnBoardOf, unquotedPlans } from './close-steps.mjs';
+import { MOST_READ, MOST_TIME, approvalCommand, approvalLines, approvedByShell, closeLines, closedByShell, closedBySession, closedPlaces, commandsOfItem, docsDue, hookLines, olderClose, passed, readingBudget, readsOnly, rowsWritten, runsOnBoardOf, unquotedPlans } from './close-steps.mjs';
 
 const WORD = /(?<![A-Za-z0-9_-])T1(?![A-Za-z0-9_-])/;
 
@@ -542,4 +542,110 @@ test('no crafted command keeps a reader busy for a second', () => {
   const quoted = `git ${'-c "a=b" '.repeat(28)}add STATUS.md # T1 done`;
   within('quoted options, the reader of the close steps', () => closedByShell([quoted], WORD));
   within('quoted options, the reader of the rules', () => rowsWritten({ command: quoted, tool: 'Bash' }));
+});
+
+const heredoc = (name, text) => `cat > ${name} <<'EOF'\n${text}\nEOF\n`;
+const repeated = (unit, length) => unit.repeat(Math.floor(length / unit.length));
+const upTo64K = (head, unit, tail = '') => head + repeated(unit, 64 * 1024 - head.length - tail.length) + tail;
+const fifty = (each) => Array.from({ length: 50 }, (_, i) => each(i)).join('');
+// Rows that name no id of their own, so that each stands for every key of the text.
+const manyKeys = (nth) => upTo64K(`cat > STATUS.md <<'EOF'\n{${Array.from({ length: 6900 }, (_, i) => `a${i}`).join()},${nth},\n`, '|${|done|\n', 'EOF');
+
+// The commands that run or name one written file many times, each with the rows it writes.
+const MANY_USES = {
+  'a script run on every line, fifty targets': [upTo64K(heredoc('x', `${fifty((i) => `writeFileSync(t${i},1);`)}// STATUS.md\n${repeated("a1='STATUS.md';", 30000)}`), 'node x\n'), []],
+  'a script run on every line, fifty helpers': [upTo64K(heredoc('x', `${fifty((i) => `writeFileSync(t${i},1);(t${i})=>1;`)}${repeated('f(a)+', 30000)}`), 'node x\n', '# STATUS.md'), []],
+  'data named many times by a script': [upTo64K(`${heredoc('x.mjs', "fs.writeFileSync('STATUS.md', t)")}${heredoc('d', repeated('| T1 | done |\n', 32000))}node x.mjs STATUS.md`, ' d'), ['T1']],
+  'data named many times by a script known by name': [upTo64K(`${heredoc('d', repeated('| T1 | done |\n', 32000))}node board.mjs STATUS.md`, ' d'), ['T1']],
+};
+
+test('one written file, run or named many times in a call, keeps no reader busy for a second', () => {
+  const slow = [];
+  for (const [name, [command, ids]] of Object.entries(MANY_USES)) {
+    assert.ok(command.length <= 64 * 1024, name);
+    const from = performance.now();
+    const rows = rowsWritten({ command, tool: 'Bash' });
+    const took = Math.round(performance.now() - from);
+    if (took >= 1000) slow.push(`${name}: ${took} ms`);
+    assert.deepEqual([...rows.keys()], ids, name);
+  }
+  assert.deepEqual(slow, []);
+});
+
+test('rows that stand for every key of a text are read in one pass of its keys', () => {
+  const from = performance.now();
+  for (let nth = 0; nth < 20; nth += 1) assert.equal(rowsWritten({ command: manyKeys(nth), tool: 'Bash' }).size, 6900);
+  const took = Math.round(performance.now() - from);
+  assert.ok(took < 2000, `20 commands: ${took} ms`);
+});
+
+test('a written file is read once for all its uses and targets, so a call costs a few passes over its text', () => {
+  for (const [name, [command]] of Object.entries(MANY_USES)) {
+    const budget = readingBudget({ time: Infinity });
+    rowsWritten({ command, tool: 'Bash' }, budget);
+    // The fifty targets of one script are one pass each.
+    assert.ok(budget.used < 60 * command.length, `${name}: ${budget.used} characters`);
+  }
+});
+
+test('the reading budget counts the characters of every step and the time, and stays spent', () => {
+  assert.equal(MOST_TIME, 2000);
+  assert.ok(MOST_READ > 0);
+  const characters = readingBudget({ characters: 100 });
+  assert.equal(characters.take(60), true);
+  assert.equal(characters.take(40), true);
+  assert.deepEqual([characters.used, characters.spent], [100, false]);
+  assert.equal(characters.take(1), false);
+  assert.deepEqual([characters.take(0), characters.spent], [false, true]);
+  assert.equal(readingBudget({ time: 0 }).take(1), false);
+});
+
+test('a call that the spent budget leaves read in part claims nothing', () => {
+  const run = { command: 'node board.mjs STATUS.md T1 done; node board.mjs STATUS.md T2 done', tool: 'Bash' };
+  const whole = readingBudget();
+  assert.deepEqual([...rowsWritten(run, whole).keys()], ['T1', 'T2']);
+  // Short of the last step alone, after the row of T1 was read, and of every step.
+  for (const characters of [whole.used - 1, 1]) assert.equal(rowsWritten(run, readingBudget({ characters })).size, 0, String(characters));
+});
+
+test('with the budget spent the task at hand and the later ones are not claimed, as a later write or a second writer may be unread', () => {
+  const ledger = [closeRow(0), { kind: 'close', task: 'T2', time: stamp(0) }];
+  const second = (extra) => shellRun(2, { command: 'node board.mjs STATUS.md T1 done  ', pos: 7, ...extra });
+  const two = [shellRun(1), second()];
+  const whole = readingBudget();
+  assert.equal(places({ ledger, runs: two, budget: whole }).get('T1').place, 7.5);
+  assert.equal(places({ ledger, runs: two, budget: readingBudget({ characters: whole.used - 1 }) }).size, 0);
+  // Equal commands are read once.
+  const equal = readingBudget();
+  places({ ledger, runs: Array.from({ length: 100 }, () => shellRun(1)), budget: equal });
+  const one = readingBudget();
+  places({ ledger, runs: [shellRun(1)], budget: one });
+  assert.equal(equal.used, one.used);
+  // A task read in full before the budget was spent stays claimed.
+  const later = shellRun(2, { command: 'node board.mjs STATUS.md T2 done', pos: 7 });
+  const of = (characters) => [...places({ ids: ['T1', 'T2'], ledger, runs: [shellRun(1)], budget: readingBudget({ characters }) }).keys()];
+  const first = readingBudget();
+  places({ ledger, runs: [shellRun(1)], budget: first });
+  assert.deepEqual(of(first.used), ['T1']);
+  assert.deepEqual([...places({ ids: ['T1', 'T2'], ledger, runs: [shellRun(1), later], budget: readingBudget({ characters: first.used }) }).keys()], []);
+});
+
+test('the runs of an item are not read past the budget', () => {
+  const item = { name: '001 - Alpha', dir: path.resolve(path.sep, 'items', '001 - Alpha'), real: path.resolve(path.sep, 'items', '001 - Alpha') };
+  const run = { command: 'node board.mjs STATUS.md T1 done', cwd: item.dir };
+  assert.equal(runsOnBoardOf([run, run], item, [item.name]).length, 2);
+  assert.equal(runsOnBoardOf([run, run], item, [item.name], readingBudget({ characters: run.command.length * 4 })).length, 1);
+});
+
+// The limit and the order of the steps: each case fails with its own line of the reader taken out.
+test('a command of more than 64 KB is not read for a write', () => {
+  const command = 'node board.mjs STATUS.md T1 done #';
+  const long = (length) => command + 'x'.repeat(length - command.length);
+  assert.equal(writes(long(64 * 1024)), true);
+  assert.equal(writes(long(64 * 1024 + 1)), false);
+});
+
+test('the first state after a row is the state of that row, and a later cell that says done is none', () => {
+  assert.equal(writes("echo '| T1 | pending | note | done |' >> STATUS.md"), false);
+  assert.equal(writes("echo '| T1 | done | note | pending |' >> STATUS.md"), true);
 });
