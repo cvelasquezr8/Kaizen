@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// class: advisory - it blocks a failing report once per agent, then lets the stop through; an internal error, a slow git or a spent budget never holds a stop.
+// class: advisory - it blocks a failing report once per agent, then lets the stop through; an internal error never holds a stop, and a slow
+// git or a spent budget holds one only over a claim whose repository was still to be looked into.
 // SubagentStop hook for the `worker` subagent: checks the final reply against the contract of agents/worker.md (Report): the
 // worker-report fence is there and parses (parse-report.mjs), and files_changed matches the git delta of the repos the worker wrote.
 // - Pass: nothing on stdout, exit 0.
@@ -18,7 +19,7 @@
 // that no claim names exactly and no scratch entry names. Only W and D together are attributed to the worker: D also holds other sessions' changes.
 // Shell writes (`>`, `>>`, `tee`) are only guessed from the command text, so they are never charged: a file changed that way and left out of
 // files_changed passes. When git or the transcript cannot be read, or the time budget is spent, the attest is skipped (could-not-check) and the parse
-// verdict is still answered.
+// verdict is still answered. The one exception is the later look into the repository of a claimed path: failing there leaves that claim an error.
 // Counters and the marks of the decision lines live in the guard state of the session (withState), keys `worker-report:*` only. One run
 // line (logs/runs.jsonl) per call, on exit: verdict, attest, errors (a count) and, when a line lacked, lacks (the rules). It never holds report
 // text or paths.
@@ -176,8 +177,13 @@ function attestFiles(report, cwd, transcript) {
       const shows = () => inside.some((p) => [...changed.keys()].some((c) => under(c, p)));
       if (!inside.length || shows()) continue;
       // The status of a repository does not look into its submodules: a claimed one is asked as the repository it is. Git answers
-      // no status inside a `.git` folder, so nothing is asked there.
-      for (const p of inside) if (fs.existsSync(p) && !p.split(path.sep).includes('.git')) look(fs.statSync(p).isDirectory() ? p : path.dirname(p));
+      // no status inside a `.git` folder, so nothing is asked there. A look that cannot be made, or finds no time, shows no change:
+      // the claim keeps its error. Giving up the whole check here would drop the errors of every other claim with it.
+      for (const p of inside) {
+        try {
+          if (fs.existsSync(p) && !p.split(path.sep).includes('.git')) look(fs.statSync(p).isDirectory() ? p : path.dirname(p));
+        } catch (e) { if (!(e instanceof CouldNotCheck)) throw e; }
+      }
       if (!shows()) errors.push(`files_changed lists ${claim} but git shows no change in it`);
     }
     const norm = (s) => sameDir(slash(s));

@@ -964,6 +964,32 @@ test('a claim of a submodule, or of a file in it, that a command changed is true
   assert.equal(claimed(s, 'other', top.dir, 'sm/b.txt'), 'failed');
 });
 
+// The verdict and the errors for a report that claims `claims`, from a run that used no editing tool.
+const judged = (s, cwd, claims) => {
+  const r = s.run(s.input({ cwd, last_assistant_message: report({ files_changed: claims.map((c) => `${c} - edited by the codemod`) }) }));
+  assert.equal(r.status, 0, r.stderr);
+  return { got: [s.last().verdict, s.last().attest], errors: r.out ? numbered(r.out) : [] };
+};
+
+test('a claim in an ignored folder whose .git file points nowhere keeps its error, and so does a false claim beside it', (t) => {
+  const s = setup(t);
+  const repo = planRepo(path.join(s.dir, 'plain'));
+  fs.mkdirSync(path.join(repo.dir, '.git', 'info'), { recursive: true });
+  fs.appendFileSync(path.join(repo.dir, '.git', 'info', 'exclude'), 'old/\n');
+  fs.mkdirSync(path.join(repo.dir, 'old'));
+  fs.writeFileSync(path.join(repo.dir, 'old', '.git'), 'gitdir: ./nowhere\n');
+  fs.writeFileSync(path.join(repo.dir, 'old', 'f.txt'), 'one\n');
+  assert.deepEqual(judged(s, repo.dir, ['b.txt', 'old/f.txt']), blocked(NOT_CHANGED('b.txt'), NOT_CHANGED('old/f.txt')));
+});
+
+test('a claim of a clean submodule with a filter that cannot be turned off keeps its error, and so does a false claim beside it', (t) => {
+  const s = setup(t);
+  const { top, sm } = withSubmodule(s);
+  plantNamed(sm);
+  assert.deepEqual(judged(s, top.dir, ['sm', 'b.txt']), blocked(NOT_CHANGED('sm'), NOT_CHANGED('b.txt')));
+  assert.ok(!sm.ran(), 'the submodule ran its own command');
+});
+
 test('a claim of a file inside .git stays a claim that git shows no change in', (t) => {
   const s = setup(t);
   const repo = planRepo(path.join(s.dir, 'plain'));
