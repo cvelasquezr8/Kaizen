@@ -41,11 +41,13 @@
 //      evidence: the log may have rotated its run away, so DORMANT would be a guess. A run within maxAgeDays drops it
 //      (live); without one the component is STALE-TRIGGER, counted apart, and does not fail the check. A missed trigger
 //      inside the log is still DORMANT (the newest one is named). No run log at all: no such rule.
-//   CLASS a map entry may carry class "idle-by-design" with a reason: BROKEN on a failure, live on a recorded use in
-//      the window, else IDLE-BY-DESIGN, never DORMANT. It is UNKNOWN, as without the class, when the entry is wrong
-//      (incomplete, an invalid setting), its jobs cannot load checks/schedule.mjs, a hook's settings.json cannot be read,
-//      or a failure source cannot be fully read and no failure was kept. A class without a reason or an unknown class
-//      stops the check.
+//   CLASS a map entry may carry class "idle-by-design" with a reason: live on a recorded use in the window, else
+//      IDLE-BY-DESIGN, never DORMANT. A failure counts only where R3 and R7 read one: a hook (guard-budget deny,
+//      PreToolUse failure or time-out, not wired) and tripwire evidence (its verdicts). For every other part the class
+//      says only that no use is no fault: a failure of theirs is not seen here.
+//      It is UNKNOWN, as without the class, when the entry is wrong (incomplete, an invalid setting), its jobs cannot
+//      load checks/schedule.mjs, a hook's settings.json cannot be read, or a failure source cannot be fully read and no
+//      failure was kept. A class without a reason or an unknown class stops the check.
 //   JOBS a map entry may name the daily jobs that run the component ("jobs": ["F63"]): a job that a line of the daily
 //      runner, in the run log of either profile, reports as ok or found is a run at the time of that line, beside what
 //      the evidence shows. A job line dated ahead by more than the clock allowance of checks/schedule.mjs is no run.

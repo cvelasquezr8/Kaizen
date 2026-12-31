@@ -40,7 +40,7 @@ Its `project-store` line reads the store of the hooks, scripts and skills of one
 
 ## Liveness classes and closing rule
 - The check closes when broken, dormant and unknown are all 0. Excepted, idle, idle-by-design and stale-trigger pass.
-- An entry of `liveness-triggers.json` may carry `"class": "idle-by-design"` with a non-empty `"reason"`: broken on a failure, live on a use in the window, else `IDLE-BY-DESIGN`. Any other class, or no reason, fails the check.
+- An entry of `liveness-triggers.json` may carry `"class": "idle-by-design"` with a non-empty `"reason"`: live on a use in the window, else `IDLE-BY-DESIGN`. A failure counts only where this check reads one: a hook (budget deny, failed or timed-out `PreToolUse` run, not wired) and `tripwire` evidence (its verdicts). For every other part the class says only that no use is no fault: a failure of theirs is not seen here. Any other class, or no reason, fails the check.
 - An entry may carry `"jobs"`, names of `schedule.json`: a job the daily runner reports as `ok` or `found` in its run line is a run of the component at that time, unless the line is dated more than 5 minutes ahead, beside what its evidence shows; an unknown name reads `UNKNOWN`.
 - A `session` trigger with `mod-heartbeat` evidence is also covered by an older heartbeat of the same session, outside the window, when the session was prompted inside it.
 - `STALE-TRIGGER`: every missed trigger is older than the kept run log and there is no run within `maxAgeDays`.

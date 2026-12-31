@@ -1839,6 +1839,14 @@ test('the shipped map marks exactly the on-demand components idle by design, eac
   }
 });
 
+// The check reads failures of hooks and of tripwire evidence only, so the texts say that a failure of any other classed
+// part is not seen. An entry whose failures are read is named here, and then those texts need it too.
+const CLASSED_WITH_FAILURE_SOURCE = [];
+test('the shipped map classes idle by design only parts with no failure source, or the test names them', () => {
+  const read = Object.entries(shipped()).filter(([id, s]) => s.class !== undefined && (id.startsWith('hook:') || s.evidence === 'tripwire'));
+  assert.deepEqual(read.map(([id]) => id).sort(), CLASSED_WITH_FAILURE_SOURCE);
+});
+
 // A session writes its heartbeat when it starts and can be prompted days later, so the window can leave the prompt inside
 // and the heartbeat of the same session just outside.
 const BEAT_COMPS = ['mod:item-tasks'];
