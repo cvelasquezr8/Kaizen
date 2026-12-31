@@ -134,6 +134,28 @@ test('the shipped contract calls only the daily sweep covered', () => {
   assert.deepEqual(Object.keys(functions).filter((id) => functions[id].state === 'covered'), ['F57']);
 });
 
+// The functions that act and that a scheduled task of the app starts: without its id and prompt here, no other machine can
+// make the task. F10 is a part of the weekly report, so what starts F13 starts it too.
+const SCHEDULED = [
+  ['F13', 'kaizen-weekly-report', 'tools/metrics/README.md', 'tools/metrics/metrics.mjs week'],
+  ['F14', 'kaizen-weekly-report', 'tools/metrics/README.md', 'tools/metrics/metrics.mjs week'],
+  ['F42', 'kaizen-surprise-audit', 'tools/surprise-audit/README.md', 'tools/surprise-audit/surprise-audit.mjs sample'],
+];
+
+test('a shipped function that a scheduled task starts has the task id and its prompt in that README', async (t) => {
+  const { functions } = JSON.parse(fs.readFileSync(path.join(REPO, 'checks', 'functions.json'), 'utf8'));
+  for (const [id, task, file, command] of SCHEDULED) {
+    await t.test(id, () => {
+      assert.equal(functions[id].state, 'acts');
+      const text = fs.readFileSync(path.join(REPO, file), 'utf8').replace(/\r\n/g, '\n');
+      const section = text.split(/^## When it runs$/m)[1]?.split(/^## /m)[0] ?? '';
+      assert.ok(section.includes(`\`taskId\` \`${task}\``), `${file} names no task ${task}`);
+      const prompt = section.match(/^```text\n([\s\S]*?)^```$/m)?.[1] ?? '';
+      assert.ok(prompt.includes(command), `${file} holds no prompt that runs ${command}`);
+    });
+  }
+});
+
 test('a component listed in two functions passes', () => {
   passes(check({ functions: withChange((c) => { c.functions.F03.components = ['tool:a']; }) }));
 });

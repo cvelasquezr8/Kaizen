@@ -49,3 +49,25 @@ node tools/metrics/metrics.mjs measure <item-dir> --task <id> [--claude-home <di
 - Score per task = start - per_confirmed x confirmed - per_extra_round x (rounds - 1) - per_escaped x escaped, never below the floor (weights in `config.json`).
 
 Test: `node --test tools/metrics/*.test.mjs` (scratch folders only).
+
+## When it runs
+
+The scheduled `week` run (none of `--from`, `--to`, `--split`) is a weekly desktop scheduled task, Mondays 15:00 local. Never a cloud routine (it cannot read the local items) and never an in-conversation timer (it dies with the session).
+
+A missed week: Kaizen starts no report by itself. Once the last good result of `F13` or `F14` is more than 8 days old, the start of a session names it as late or failed (`hooks/daily-start`). A later run writes only the week that ended at the latest weekly boundary. Write a skipped week by hand with `--to <its boundary, ISO 8601 with an offset>`: that gives its weekly report alone, with no general report and no schedule result.
+
+Create it once with `create_scheduled_task` (`taskId` `kaizen-weekly-report`) and this prompt, with `<kaizen>` (the clone), `<items-root>` (the items folder), `<out>` (the folder of the reports, inside a git repository) and `<config>` (the file for `--config`) replaced by real paths:
+
+```text
+Write this week's Kaizen factory report. Use a POSIX shell (Git Bash on Windows). Change nothing except what is listed here.
+
+1. Run, from the folder <kaizen>:
+   cd "<kaizen>" && node tools/metrics/metrics.mjs week --root "<items-root>" --out "<out>" --config "<config>"
+   The command picks the window by itself: the 7 days up to the latest weekly boundary, which `weekly` in <config> sets (Monday 15:00 unless changed). Do not add any window option.
+2. If it exits 0, it prints three lines starting with "wrote" (the weekly report as .md and .json, and the general report). Exit 0 with exists lines and nothing to commit is a good end. Commit only the new report files in the repository that holds <out>, never push. The repository can hold other uncommitted changes: leave them as they are. Use the message "docs: weekly factory report <date of this Monday, YYYY-MM-DD>" and add no attribution line to it.
+   Then reply in the language of the owner, short: the report path, the Totals lines (tokens, cost, active time), the top 3 items from "Where the cost went", owner messages and questions asked, and the "Delta vs previous week" lines. Also from the "Practice" section: the "weekly run" line (missed weeks), the rules skipped (the Skipped count and tasks of each task rule, and the closes not on board), the tools not live (dormant, broken and unknown, with their lines), and the markers (the Total row of not-yet-practiced markers).
+   If the cost shows n/a, say which model has no price in <config>; do not edit the file.
+3. If the command or the commit exits non-zero, do not retry and do not edit any code or data: reply in the language of the owner with the exact stderr and say what was not written or not committed.
+
+Rules: never push, never edit files under <kaizen>, never read .env files, never delete anything.
+```
