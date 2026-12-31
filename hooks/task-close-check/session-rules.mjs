@@ -27,10 +27,12 @@
 // The rule archive is due when this session wrote a file of <item>/handoffs/ that is still there, at any time; its proof is a
 // folder of <item>/archived-sessions/ that holds <session id>.jsonl. In one Stop, an item whose line of handoff is printed
 // gets none of archive, as that line holds its command.
-// Both rules count an edit tool by its call. A shell command counts for a handoff it names when the file changed (the later
-// of its ctime and creation time) at the crossing (handoff) or the call (archive) or later, with 2 seconds to its side.
-// Still wrong: a file that another session changes afterwards counts, and on Windows Copy-Item over a file that is there
-// keeps both times, so such a write does not.
+// Both rules count an edit tool by its call. A shell command counts for a handoff it names when the file was last changed
+// (the later of its ctime and creation time) while the call ran: from the call to its result, or up to 10 minutes after a call
+// with no result, with 2 seconds to each side; for handoff the call is at the crossing or later too.
+// Still wrong: a file that another session changes while the call runs counts. Still missed: a handoff that another session
+// changed later, before the Stop, what a command in the background writes after its result, and on Windows Copy-Item over a
+// file that is there, as it keeps both times.
 // The rule memory-fallback is due when a save of this session was lost as the memory server did not answer, with no save without
 // an error after it, or the server is in its last list of failed servers with no answer after it, or when the session listed its
 // deferred tools, sent no call to it, no server of that name is still connecting and the profile has none; its proof is a save
@@ -100,7 +102,7 @@ const FALLBACK_SAVED = /^(?:created|updated) .+\.md\r?$/m;
 // The commands that move the folder of the shell.
 const MOVES = new Set(['cd', 'chdir', 'pushd', 'push-location', 'set-location', 'sl', 'popd', 'pop-location']);
 const GIT_PROGRAM = /(?:^|[\\/])git(?:\.exe)?$/i;
-// What two clocks may differ, and how long a call of git commit with no result may have run.
+// What two clocks may differ, and how long a call with no result may have run.
 const CLOCKS = 2000;
 const NO_RESULT = 10 * 60_000;
 // What one child of git may take, and all of them at one Stop: the hook has 30 seconds for all it does.
@@ -191,8 +193,8 @@ function changedAt(file) {
 
 // Whether a file directly in <item>/handoffs/ was written by a call of this session, with since at that time or later: the
 // reply that crosses the limit was already over it. A shell command that names the file may only read it, or write the one
-// of that name in another item, so it counts when the file changed since then, or with no since after the call, with 2
-// seconds for two clocks that differ.
+// of that name in another item, so it counts when the file was last changed while that call ran: from its time to that of its
+// result, or up to NO_RESULT after a call with none, with 2 seconds to each side for two clocks that differ.
 function handedOff(item, since, writes = new Map()) {
   const entries = entriesOf(path.join(item, 'handoffs'));
   const later = [...writes.values()].filter(({ at }) => since === undefined || at >= since);
@@ -201,9 +203,13 @@ function handedOff(item, since, writes = new Map()) {
     const named = slashed(`handoffs/${entry.name}`);
     // The path of an edit is compared from the name of the item on, as its folder may have moved since.
     const file = slashed(`/${path.basename(item)}/${named}`);
-    return later.some((write) => (write.file
-      ? write.file.endsWith(file)
-      : namesWhole(write.text, named) && changedAt(path.join(item, 'handoffs', entry.name)) >= (since ?? write.at) - 2000));
+    return later.some((write) => {
+      if (write.file) return write.file.endsWith(file);
+      if (!namesWhole(write.text, named)) return false;
+      const { at, end = at + NO_RESULT } = write;
+      const changed = changedAt(path.join(item, 'handoffs', entry.name));
+      return changed >= at - CLOCKS && changed <= end + CLOCKS;
+    });
   });
 }
 
@@ -626,13 +632,16 @@ function readContext(seen, entry) {
   else delete seen.crossed;
 }
 
-// The calls of one entry that may have written a handoff, by their id: the time, and the path of an edit tool or the text of
-// a shell command. One that failed is dropped. Nothing else is kept, as a transcript may be very large.
+// The calls of one entry that may have written a handoff, by their id: the time, that of the result, and the path of an edit
+// tool or the text of a shell command. One that failed is dropped. Nothing else is kept, as a transcript may be very large.
 function readWrites(seen, entry) {
   const content = entry?.message?.content;
   if (!Array.isArray(content)) return;
   for (const item of content) {
-    if (item?.type === 'tool_result' && item.is_error) seen.writes?.delete(item.tool_use_id);
+    const call = item?.type === 'tool_result' ? seen.writes?.get(item.tool_use_id) : undefined;
+    // A result with no time leaves an end that no change of a file is within.
+    if (call && item.is_error) seen.writes.delete(item.tool_use_id);
+    else if (call) call.end = Date.parse(entry.timestamp);
     if (item?.type !== 'tool_use') continue;
     const edit = EDIT_TOOLS.includes(item.name);
     const written = edit ? item.input?.file_path ?? item.input?.notebook_path : SHELL_TOOLS.includes(item.name) ? item.input?.command : undefined;
