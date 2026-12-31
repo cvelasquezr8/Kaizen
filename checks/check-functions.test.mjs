@@ -135,23 +135,70 @@ test('the shipped contract calls only the daily sweep covered', () => {
 });
 
 // The functions that act and that a scheduled task of the app starts: without its id and prompt here, no other machine can
-// make the task. F10 is a part of the weekly report, so what starts F13 starts it too.
-const SCHEDULED = [
-  ['F13', 'kaizen-weekly-report', 'tools/metrics/README.md', 'tools/metrics/metrics.mjs week'],
-  ['F14', 'kaizen-weekly-report', 'tools/metrics/README.md', 'tools/metrics/metrics.mjs week'],
-  ['F42', 'kaizen-surprise-audit', 'tools/surprise-audit/README.md', 'tools/surprise-audit/surprise-audit.mjs sample'],
-];
+// make the task. `command` is the whole command that the task runs; F42 also needs its re-arm step, or it runs once.
+const WEEKLY = {
+  task: 'kaizen-weekly-report',
+  file: 'tools/metrics/README.md',
+  runs: 'tools/metrics/metrics.mjs week',
+  command: 'cd "<kaizen>" && node tools/metrics/metrics.mjs week --root "<items-root>" --out "<out>" --config "<config>"',
+};
+const SURPRISE = {
+  task: 'kaizen-surprise-audit',
+  file: 'tools/surprise-audit/README.md',
+  runs: 'tools/surprise-audit/surprise-audit.mjs sample',
+  command: 'node <kaizen>/tools/surprise-audit/surprise-audit.mjs sample --items-root "<items-root>" --since auto',
+  step: '1. Re-arm first: run `node <kaizen>/tools/surprise-audit/surprise-audit.mjs next-time` and call update_scheduled_task with taskId "kaizen-surprise-audit" and fireAt set to the printed time.',
+};
+const SCHEDULED = [{ id: 'F13', ...WEEKLY }, { id: 'F14', ...WEEKLY }, { id: 'F42', ...SURPRISE }];
 
-test('a shipped function that a scheduled task starts has the task id and its prompt in that README', async (t) => {
-  const { functions } = JSON.parse(fs.readFileSync(path.join(REPO, 'checks', 'functions.json'), 'utf8'));
-  for (const [id, task, file, command] of SCHEDULED) {
-    await t.test(id, () => {
-      assert.equal(functions[id].state, 'acts');
-      const text = fs.readFileSync(path.join(REPO, file), 'utf8').replace(/\r\n/g, '\n');
-      const section = text.split(/^## When it runs$/m)[1]?.split(/^## /m)[0] ?? '';
-      assert.ok(section.includes(`\`taskId\` \`${task}\``), `${file} names no task ${task}`);
-      const prompt = section.match(/^```text\n([\s\S]*?)^```$/m)?.[1] ?? '';
-      assert.ok(prompt.includes(command), `${file} holds no prompt that runs ${command}`);
+const shipped = () => ({
+  functions: JSON.parse(fs.readFileSync(path.join(REPO, 'checks', 'functions.json'), 'utf8')).functions,
+  readmes: Object.fromEntries([WEEKLY, SURPRISE].map(({ file }) => [file, fs.readFileSync(path.join(REPO, file), 'utf8').replace(/\r\n/g, '\n')])),
+});
+
+// What is wrong with the scheduled functions of a contract and its READMEs, one entry per gap.
+function scheduledGaps({ functions, readmes }) {
+  const gaps = [];
+  for (const { id, task, file, runs, command, step } of SCHEDULED) {
+    if (functions[id].state !== 'acts') gaps.push(`${id} state`);
+    const section = readmes[file].split(/^## When it runs$/m)[1]?.split(/^## /m)[0] ?? '';
+    if (!section.includes(`\`taskId\` \`${task}\``)) gaps.push(`${id} task`);
+    const lines = (section.match(/^```text\n([\s\S]*?)^```$/m)?.[1] ?? '').split('\n');
+    // A command of a prompt is a line of its own that starts with cd or node, or what stands between backticks.
+    const commands = lines.flatMap((l) => (/^\s*(cd|node) /.test(l) ? [l.trim()] : [...l.matchAll(/`([^`]+)`/g)].map((m) => m[1])));
+    const found = commands.filter((c) => c.includes(runs));
+    if (found.length !== 1 || found[0] !== command) gaps.push(`${id} command`);
+    if (step && !lines.includes(step)) gaps.push(`${id} step`);
+  }
+  // F10 is a part of the weekly report, so what starts F13 starts it too.
+  if (functions.F13.state === 'acts' && functions.F10.state !== 'acts') gaps.push('F10 state');
+  return gaps;
+}
+
+test('a shipped function that a scheduled task starts has the task id and its prompt in that README', () => {
+  assert.deepEqual(scheduledGaps(shipped()), []);
+});
+
+test('a wrong copy of a scheduled prompt or of the state of F10 is refused', async (t) => {
+  const inReadme = ({ file }, from, to) => (c) => { c.readmes[file] = c.readmes[file].replace(from, () => to); };
+  const weekly = (to) => inReadme(WEEKLY, WEEKLY.command, to);
+  const sample = (from, to) => inReadme(SURPRISE, from, to);
+  const both = ['F13 command', 'F14 command'];
+  const wrong = [
+    ['the weekly command without its options', weekly('cd "<kaizen>" && node tools/metrics/metrics.mjs week'), both],
+    ['the weekly command with a window option', weekly(`${WEEKLY.command} --to "<boundary>"`), both],
+    ['the weekly command with a path in place of a placeholder', weekly(WEEKLY.command.replace('<out>', 'reports')), both],
+    ['a second weekly command with a window option', weekly(`${WEEKLY.command}\n   node tools/metrics/metrics.mjs week --from "<date>"`), both],
+    ['the sample command without its options', sample(SURPRISE.command, 'node <kaizen>/tools/surprise-audit/surprise-audit.mjs sample'), ['F42 command']],
+    ['the surprise prompt without its re-arm step', sample(`${SURPRISE.step}\n`, ''), ['F42 step']],
+    ['the re-arm step without the task update', sample(SURPRISE.step, '1. Run `node <kaizen>/tools/surprise-audit/surprise-audit.mjs next-time`.'), ['F42 step']],
+    ['F10 back in extend', (c) => { c.functions.F10.state = 'extend'; }, ['F10 state']],
+  ];
+  for (const [name, change, gaps] of wrong) {
+    await t.test(name, () => {
+      const copy = shipped();
+      change(copy);
+      assert.deepEqual(scheduledGaps(copy), gaps);
     });
   }
 });

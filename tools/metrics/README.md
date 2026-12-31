@@ -52,7 +52,7 @@ Test: `node --test tools/metrics/*.test.mjs` (scratch folders only).
 
 ## When it runs
 
-The scheduled `week` run (none of `--from`, `--to`, `--split`) is a weekly desktop scheduled task, Mondays 15:00 local. Never a cloud routine (it cannot read the local items) and never an in-conversation timer (it dies with the session).
+The scheduled `week` run (none of `--from`, `--to`, `--split`) is a weekly desktop scheduled task that runs at or after the weekly boundary. `weekly` in `<config>` sets that boundary (`weekStartDay`, `weekStartHour` and `utcOffset`; as shipped Monday 15:00 at -05:00), and a run before it reports the week before. Where the local offset is another one, set `weekly.utcOffset` to it, or set the day and hour of the task to the boundary read in local time. With daylight saving the boundary falls on two local hours in a year: the later one is safe all year. Never a cloud routine (it cannot read the local items) and never an in-conversation timer (it dies with the session).
 
 A missed week: Kaizen starts no report by itself. Once the last good result of `F13` or `F14` is more than 8 days old, the start of a session names it as late or failed (`hooks/daily-start`). A later run writes only the week that ended at the latest weekly boundary. Write a skipped week by hand with `--to <its boundary, ISO 8601 with an offset>`: that gives its weekly report alone, with no general report and no schedule result.
 
@@ -63,8 +63,13 @@ Write this week's Kaizen factory report. Use a POSIX shell (Git Bash on Windows)
 
 1. Run, from the folder <kaizen>:
    cd "<kaizen>" && node tools/metrics/metrics.mjs week --root "<items-root>" --out "<out>" --config "<config>"
-   The command picks the window by itself: the 7 days up to the latest weekly boundary, which `weekly` in <config> sets (Monday 15:00 unless changed). Do not add any window option.
-2. If it exits 0, it prints three lines starting with "wrote" (the weekly report as .md and .json, and the general report). Exit 0 with exists lines and nothing to commit is a good end. Commit only the new report files in the repository that holds <out>, never push. The repository can hold other uncommitted changes: leave them as they are. Use the message "docs: weekly factory report <date of this Monday, YYYY-MM-DD>" and add no attribution line to it.
+   The command picks the window by itself: the 7 days up to the latest weekly boundary, which `weekly` in <config> sets (as shipped Monday 15:00 at -05:00). Do not add any window option.
+2. If it exits 0, what it printed tells what happened:
+   - Three lines starting with "wrote" (the weekly report as .md and .json, and the general report): commit the new report files.
+   - Lines starting with "exists" alone, with no "wrote" line and no error about the general report: there is nothing to commit, and that is a good end.
+   - "exists" for the weekly report and "wrote" for the general one: commit what is new.
+   - A line on stderr that starts with "general report:" or "factory-report:": the weekly report is good and the general one failed. Commit the weekly one if it is new, reply with that line and say that the general report was not made.
+   The new report files are WEEKLY-REPORT-YYYY-MM-DD.md and .json, GENERAL-REPORT-YYYY-MM-DD.md and the snapshot beside it, GENERAL-REPORT-YYYY-MM-DD.md.snapshot.json, which no line prints. Commit only these, in the repository that holds <out>, never push. The repository can hold other uncommitted changes: leave them as they are. Use the message "docs: weekly factory report YYYY-MM-DD", with the date in the name of the weekly report that the command printed (not the day of the run), and add no attribution line to it.
    Then reply in the language of the owner, short: the report path, the Totals lines (tokens, cost, active time), the top 3 items from "Where the cost went", owner messages and questions asked, and the "Delta vs previous week" lines. Also from the "Practice" section: the "weekly run" line (missed weeks), the rules skipped (the Skipped count and tasks of each task rule, and the closes not on board), the tools not live (dormant, broken and unknown, with their lines), and the markers (the Total row of not-yet-practiced markers).
    If the cost shows n/a, say which model has no price in <config>; do not edit the file.
 3. If the command or the commit exits non-zero, do not retry and do not edit any code or data: reply in the language of the owner with the exact stderr and say what was not written or not committed.
