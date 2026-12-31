@@ -1,9 +1,9 @@
 // commit-guard: PreToolUse hook for Bash and PowerShell. On `git commit` it checks the message (Conventional header, no
 // AI attribution, no internal ids, no workflow phrases, no private terms), the lines the commit adds (ids, token shapes),
 // the staged file names (no sensitive file), the branch (not main, master, developer, develop) and, for the main thread,
-// the approved-work list. A commit of the main thread with no lane line is recorded. It compares the commit's author and
-// committer addresses with the one the account map records for the
-// repository folder. It parses and classifies the command; it never runs it (the one process it starts is git).
+// the approved-work list. A commit of the main thread with no lane line is recorded, and so is one of a session that works on an
+// item with an approval that is only a title. It compares the commit's author and committer addresses with the one the account map
+// records for the repository folder. It parses and classifies the command; it never runs it (the one process it starts is git).
 // A commit run through `wsl [-d <distro>] --exec git -C <linux dir> commit ...` is read like a native one, but every process the guard
 // starts for it (git, and `cat` for -F) runs inside WSL through `wsl --exec`, never Windows git on a Linux path; without an absolute
 // Linux -C, with GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE / --git-dir / --work-tree, or with a GIT_ name in WSLENV, it is refused
@@ -12,14 +12,15 @@
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGuard, guardHome } from '../lib/guard-core.mjs';
+import { runGuard, guardHome, ownerQuote } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
 import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
 import { certainCommitDir, inTemp } from '../lib/scratch.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
 import { isWorkerBrief, readSession } from '../lib/lane.mjs';
-import { PROTECTED_BRANCHES, CHDIR, refusal, inWsl, git, gitFolder, checkWslEnv, gitArgs, branchOf, approval, STAGE_FIRST } from './commit-repo.mjs';
+import { sessionItems } from '../lib/session-items.mjs';
+import { PROTECTED_BRANCHES, CHDIR, refusal, inWsl, git, gitFolder, checkWslEnv, gitArgs, branchOf, liveApproval, STAGE_FIRST } from './commit-repo.mjs';
 
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
@@ -49,12 +50,17 @@ const generatedByAi = (text) => text.split(/\r?\n/).some((line) => [...line.matc
   .some((m) => /^\s*$/.test(line.slice(0, m.index)) || !buildTool((m[1] ?? '').toLowerCase().replace(/[.,;:!?]+$/, ''), m[0]) || /[\p{L}\p{N}]/u.test(sentenceTail(m, line).replace(VERSION, ''))));
 // The only findings that carry the repository as their subject, so an allowlist entry can name a repository for these and no other rule.
 const SUBJECT_RULES = new Set(['protected-branch', 'unapproved-work', 'internal-id', 'diff-internal-id']);
-const ownerQuote = (reason) => /["“][^"”]{3,}["”]/.test(reason);
+// Their hatch reason must quote the owner. Those words are a decision, so the retry cap and the session ceiling do not stop them.
+const OWNER_CAP_RULES = new Set(['ai-attribution', 'workflow-phrase', 'secret-token', 'diff-secret-token']);
+const OWNER_RULES = new Set(['unapproved-work', 'title-approval', ...OWNER_CAP_RULES]);
 
 const NAMES = [
   'commit-format', 'ai-attribution', 'internal-id', 'workflow-phrase', 'private-term', 'secret-token', 'diff-internal-id', 'diff-secret-token',
-  'staged-sensitive', 'protected-branch', 'unapproved-work', 'unreadable-message', 'private-terms-missing', 'missing-folder',
+  'staged-sensitive', 'protected-branch', 'unapproved-work', 'title-approval', 'unreadable-message', 'private-terms-missing', 'missing-folder',
 ];
+// A plan file, as tools/approve-work stores one: an absolute path of a .md file. Anything else is a title. Told by the text alone:
+// nothing is opened, so a plan on a network share is never reached.
+const isPlanFile = (plan) => typeof plan === 'string' && path.isAbsolute(plan) && /\.md$/i.test(plan);
 
 // Only ENOENT means "not created yet"; any other stat error is not a missing folder and stays an error.
 function missing(dir) {
@@ -238,7 +244,12 @@ function accountFinding(ctx) {
   }
 }
 
-const hatchNote = (isMain, rule) => (isMain ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '');
+// account is not in OWNER_RULES: its own hatchValid asks for the words and keeps them out of the log.
+const hatchNote = (isMain, rule) => {
+  if (!isMain) return '';
+  const line = OWNER_RULES.has(rule) || rule === 'account' ? `# kaizen-allow ${rule}: "<owner words>", the owner's own words in quotes` : `"# kaizen-allow ${rule}: <reason>"`;
+  return ` With the owner's agreement the main thread may start the command with the line ${line}.`;
+};
 
 // The rule of the main thread that a commit follows a lane line: the one surface-guard has for an edit, for a session
 // whose work reaches a commit, unless its first message says that it is a worker. The message that names the lane can reach
@@ -269,6 +280,8 @@ function analyze(ctx) {
   const commits = [];
   commitsOf.set(ctx, commits);
   let local = new Map(); // the findings of the commit being read
+  let named; // whether the session has named an item: read from its state file once, and only when an approval asks
+  const namedAnItem = () => (named ??= sessionItems(input.session_id).length > 0);
   const add = (rule, verdict, reason, recover, extra = {}) => {
     const exception = verdict === 'deny' ? hatchNote(isMain, rule) : '';
     if (!local.has(rule)) local.set(rule, { verdict, reason, recover: `${recover}${exception}`, ...extra });
@@ -420,8 +433,12 @@ function analyze(ctx) {
     const branch = branchOf(run, abbrev); // null: detached HEAD
     if (PROTECTED_BRANCHES.has(branch)) fail('protected-branch', 'Commits on main, master, developer and develop are not allowed.', 'commit on a feature branch and let the owner merge.');
     if (isMain) {
-      const why = approval(top, branch, wsl);
+      const { why, entries } = liveApproval(top, branch, wsl);
       if (why) add('unapproved-work', 'deny', `The main thread may not commit here: ${why}.`, 'ask the owner to approve the plan for this repository and branch, or quote the owner in the hatch reason.');
+      else if (!entries.some((e) => isPlanFile(e.plan)) && namedAnItem()) {
+        add('title-approval', 'deny', 'The approval of this repository and branch is only a title, and this session works on an item: an item approves its plan file. Approve it with tools/approve-work: add --plan <plan file>, with the words of the owner in --quote.',
+          'approve the plan file with the words of the owner: node "$HOME/.claude/kaizen/tools/approve-work/approve-work.mjs" add --repo <dir> [--wsl <distro>] --plan <plan file> --quote "<owner words>".');
+      }
     }
     // The subject is the repository only when the command text proves the folder it commits in (a leading absolute cd, nothing that
     // moves it); the hook's own folder is never used. A subagent never gets one.
@@ -463,7 +480,9 @@ const analysis = (ctx) => {
 };
 const rules = [workerRule, ...NAMES.map((name) => ({
   name,
-  hatchValid: name === 'unapproved-work' ? ownerQuote : undefined,
+  recordsFirst: name === 'title-approval',
+  hatchValid: OWNER_RULES.has(name) ? ownerQuote : undefined,
+  ownerOverCap: OWNER_CAP_RULES.has(name),
   check: (ctx) => unlessDenied(ctx, () => analysis(ctx).get(name)),
 })), {
   // Its git calls start after every rule that reads the commit has been judged.

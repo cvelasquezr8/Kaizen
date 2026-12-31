@@ -371,7 +371,7 @@ test('a commit after a git init in a folder that does not exist yet gets the sam
 });
 
 // What the other commits of the command raise must still count: without it, retries never reach the cap and a later hatch
-// would get through. The order of the commits does not matter.
+// with no quotes would get through. The order of the commits does not matter.
 test('a refusal for a missing folder still counts the findings of the other commits of the command', async () => {
   const earlier = 'git commit --allow-empty -m "fix: as agreed"';
   const refusing = 'git init new-dir && git -C new-dir commit --allow-empty -m "feat: x"';
@@ -384,8 +384,10 @@ test('a refusal for a missing folder still counts the findings of the other comm
         assert.equal(r.decision?.permissionDecision, 'deny', `${mode} call ${n}: ${cmd}`);
         assert.match(r.decision.permissionDecisionReason, CLEAN_INIT, `${mode} call ${n}: ${cmd}`);
       }
-      const last = await call(`# kaizen-allow workflow-phrase: owner approved this wording\n${earlier}`);
+      const last = await call(earlier);
       assert.equal(problem(last, 'deny', 'workflow-phrase'), '', `${mode} call 3: ${cmd}`);
+      assert.match(last.decision.permissionDecisionReason, /workflow-phrase 3 or more times/, `${mode} call 3: ${cmd}`);
+      assert.equal(silent(await call(`# kaizen-allow workflow-phrase: the owner said "this wording is fine"\n${earlier}`)), '', `${mode} call 4: ${cmd}`);
     }
   }
 });
@@ -1256,7 +1258,7 @@ test('[account] the recorded address passes, letter case aside; another one is d
   passes(await accSend(COMMIT, { cwd: mine, map: mapOf([ACC, 'ME@Example.COM']) }), 'other letter case');
   const r = await accSend(COMMIT, { cwd: other });
   answers(r, 'deny', DIFFERENT, 'another address');
-  assert.match(r.decision.permissionDecisionReason, /# kaizen-allow account: <reason>/);
+  assert.match(r.decision.permissionDecisionReason, /# kaizen-allow account: "<owner words>"/);
 });
 
 test('[account] the address is the one git would use: includeIf, -c, the environment prefixes and --author', async () => {
@@ -1795,4 +1797,291 @@ test('[wsl] every git started there gets the words of the safe start for Linux',
   const calls = wslCalls().filter((c) => c.argv[0] === 'git');
   assert.ok(calls.length);
   for (const { argv } of calls) assert.deepEqual(argv.slice(8, 8 + SAFE_LINUX.length), SAFE_LINUX, argv.join(' '));
+});
+
+// ---- a rule that keeps a secret, an attribution line or a workflow phrase out asks for the owner's words ----
+const OWNER_CASES = [
+  ['workflow-phrase', 'git commit -m "feat: add x as agreed"', {}],
+  ['secret-token', `git commit -m "feat: add x ${T.token}"`, {}],
+  ['diff-secret-token', 'git commit -m "feat: x"', { cwd: mkRepo({ staged: { 'a.txt': `x = "${T.token}"\n` } }) }],
+  ['ai-attribution', 'git commit -m "feat: x" -m "Written by Claude"', {}],
+];
+const allowLine = (rule, reason, command) => `# kaizen-allow ${rule}: ${reason}\n${command}`;
+const rowsOf = (r, rule) => r.log.filter((l) => l.rule === rule).map((l) => l.verdict);
+
+for (const [rule, command, opts] of OWNER_CASES) {
+  test(`owner words: ${rule} takes an allow line only with three or more characters in quotes`, async () => {
+    for (const tool of ['Bash', 'PowerShell']) {
+      for (const reason of ['the owner said yes', 'the owner said "ok"']) {
+        assert.equal(problem(await send(allowLine(rule, reason, command), { ...opts, tool }), 'deny', rule), '', `${tool}: ${reason}`);
+      }
+      for (const reason of ['the owner said "yes"', 'the owner said \u201cyes\u201d']) {
+        const r = await send(allowLine(rule, reason, command), { ...opts, tool });
+        assert.deepEqual([r.status, r.stdout, rowsOf(r, rule)], [0, '', ['allow']], `${tool}: ${reason}`);
+      }
+      const refused = (await send(command, { ...opts, tool })).decision.permissionDecisionReason;
+      assert.ok(refused.includes(`# kaizen-allow ${rule}: "<owner words>"`), `${tool}: ${refused}`);
+      assert.doesNotMatch(refused, /<reason>/, tool);
+    }
+    const sub = await shipped(command, { ...opts, agent: 'worker' });
+    assert.equal(problem(sub, 'deny', rule), '');
+    assert.doesNotMatch(sub.decision.permissionDecisionReason, /kaizen-allow/);
+  });
+}
+
+test('owner words: plain, no quotes, then quotes in one session: refused, refused, taken', async () => {
+  for (const [rule, command, { cwd = REPO }] of OWNER_CASES) {
+    const home = fs.mkdtempSync(path.join(root, 'home-'));
+    const call = (line) => send('', { home, raw: { hook_event_name: 'PreToolUse', session_id: 'order', cwd, tool_name: 'Bash', tool_input: { command: line } } });
+    for (const line of [command, allowLine(rule, 'the owner said so', command)]) {
+      assert.equal((await call(line)).decision?.permissionDecision, 'deny', `${rule}: ${line}`);
+    }
+    const last = await call(allowLine(rule, 'the owner said "go on"', command));
+    assert.deepEqual([last.status, last.stdout, rowsOf(last, rule)], [0, '', ['deny', 'deny', 'allow']], rule);
+  }
+});
+
+test('owner words: every other rule answers an allow line with no quotes as it did', async () => {
+  const run = (command, opts) => (rule) => send(allowLine(rule, 'the owner said so', command), opts);
+  const commit = 'git commit -m "feat: x"';
+  // rule -> [what its allow line with no quotes gets, the call]
+  const OTHERS = {
+    'worker-role': ['deny', run(commit, { env: { KAIZEN_ROLE: 'worker' } })],
+    'commit-format': ['allow', run('git commit -m "bad"')],
+    'internal-id': ['allow', run(`git commit -m "feat: ${T.id} done"`)],
+    'private-term': ['allow', run('git commit -m "feat: add acmecorp rule"', { terms: 'acmecorp\n' })],
+    'diff-internal-id': ['allow', run(commit, { cwd: mkRepo({ staged: { 'a.txt': `// ${T.id}\n` } }) })],
+    'staged-sensitive': ['allow', run(commit, { cwd: mkRepo({ staged: { '.env': 'A=1\n' } }) })],
+    'protected-branch': ['allow', run(commit, { cwd: mkRepo({ branch: 'main' }) })],
+    'unapproved-work': ['deny', run(commit, { approved: null })],
+    'title-approval': ['would-deny', (rule) => titleSend({ command: allowLine(rule, 'the owner said so', commit) })], // it asks for quoted words and only records
+    'unreadable-message': ['allow', run('git commit -F -')],
+    'private-terms-missing': ['info', run(commit)],
+    'missing-folder': ['allow', run('cd <R>/new-dir && git commit -m "feat: x"')],
+    account: ['deny', (rule) => accSend(allowLine(rule, 'the owner said so', COMMIT), { cwd: place(`${ACC}/words/app`, OTHER_ADDRESS) })],
+    lane: ['allow', (rule) => laneSend([READ], { extra: { tool_input: { command: allowLine(rule, 'the owner said so', commit) } } })],
+  };
+  const named = /const NAMES = \[([\s\S]*?)\];/.exec(fs.readFileSync(guard, 'utf8'))[1].match(/[a-z][a-z-]+/g);
+  assert.deepEqual([...Object.keys(OTHERS), ...OWNER_CASES.map(([rule]) => rule)].sort(), [...named, 'worker-role', 'account', 'lane'].sort(), 'every rule of the guard is listed');
+  const cases = Object.entries(OTHERS);
+  const results = await pool(cases, ([rule, [, call]]) => call(rule));
+  cases.forEach(([rule, [answer]], i) => {
+    if (answer === 'deny') assert.equal(problem(results[i], 'deny', rule), '', rule);
+    else assert.deepEqual([results[i].status, results[i].stdout, rowsOf(results[i], rule)], [0, '', [answer]], rule);
+  });
+});
+
+test('owner words: a quoted allow line passes the repeat limit and the ceiling, one with no quotes does not', async () => {
+  for (const [rule, command, opts] of OWNER_CASES) {
+    for (const [state, braked] of [[{ denies: 10, hits: { [`commit-guard|main|${rule}`]: 10 } }, 'deny'], [{ denies: 25, hits: {} }, 'ask']]) {
+      const at = (reason) => {
+        const home = fs.mkdtempSync(path.join(root, 'home-'));
+        fs.mkdirSync(path.join(home, 'state'));
+        fs.writeFileSync(path.join(home, 'state', `guards-s${n + 1}.json`), JSON.stringify(state)); // send names its session s<n + 1>
+        return send(allowLine(rule, reason, command), { ...opts, home });
+      };
+      const quoted = await at('the owner said "go on"');
+      assert.deepEqual([quoted.status, quoted.stdout, rowsOf(quoted, rule)], [0, '', ['allow']], `${rule} ${braked}`);
+      for (const reason of ['the owner said so', '"<owner words>"']) {
+        assert.equal(problem(await at(reason), braked, rule), '', `${rule} ${braked} ${reason}`);
+      }
+    }
+  }
+});
+
+test('owner words: the refusal of unapproved-work shows the quoted form, and its quoted line still meets the limit of refusals', async () => {
+  const commit = 'git commit -m "feat: x"';
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  const call = (line) => send('', { home, approved: null, raw: { hook_event_name: 'PreToolUse', session_id: 'brake', cwd: REPO, tool_name: 'Bash', tool_input: { command: line } } });
+  const first = await call(commit);
+  assert.equal(problem(first, 'deny', 'unapproved-work'), '');
+  assert.ok(first.decision.permissionDecisionReason.includes('# kaizen-allow unapproved-work: "<owner words>"'));
+  assert.doesNotMatch(first.decision.permissionDecisionReason, /<reason>/);
+  await call(commit);
+  const third = await call(allowLine('unapproved-work', 'the owner said "go on"', commit));
+  assert.equal(problem(third, 'deny', 'unapproved-work'), '');
+  assert.match(third.decision.permissionDecisionReason, /unapproved-work 3 or more times/);
+});
+
+// ---- an approval that is only a title, in a session that named an item ----
+const DANGER = fileURLToPath(new URL('../danger-guard/danger-guard.mjs', import.meta.url));
+const TEMPS = fwd(path.join(root, 'temps')); // the temp folder as the guard sees it: the item hook keeps the state of a session there
+const stateFile = (session) => path.join(TEMPS, 'claude-item-context', `${session}.json`);
+const nameItem = (session, text) => { fs.mkdirSync(path.dirname(stateFile(session)), { recursive: true }); fs.writeFileSync(stateFile(session), text); };
+const TITLE = 'Rework the export figures';
+const PLAN = `${fwd(root)}/items/Export-PLAN.md`;
+const ITEM = '{"042":"hash"}';
+let titled = 0;
+// A commit on an approved branch, in a session whose state file holds `state` (null: no file).
+const titleSend = ({ session = `title${++titled}`, state = ITEM, plans = [TITLE], command = 'git commit -m "feat: x"', tool = 'Bash', extra, ...opts } = {}) => {
+  if (state !== null) nameItem(session, state);
+  return send('', {
+    approved: plans.map((plan) => ({ repo: REPO, branch: 'feat/x', plan, until: '2999-12-31' })),
+    env: { TEMP: TEMPS, TMP: TEMPS, TMPDIR: TEMPS },
+    ...opts,
+    raw: { hook_event_name: 'PreToolUse', session_id: session, cwd: REPO, tool_name: tool, tool_input: { command }, ...extra },
+  });
+};
+const titleRows = (r) => r.log.filter((l) => l.rule === 'title-approval').map((l) => l.verdict);
+const answered = (r) => [r.status, r.stdout, titleRows(r)];
+const RECORDED = [0, '', ['would-deny']];
+const NOTHING = [0, '', []];
+const homeWith = (guards) => {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards }));
+  return home;
+};
+
+test('title of an item: a commit approved with a title only is recorded as would-deny and passes, in both shells', async () => {
+  for (const tool of ['Bash', 'PowerShell']) {
+    // neither a relative .md nor an absolute path of another kind is a plan file
+    for (const plan of [TITLE, 'docs/Export-PLAN.md', `${fwd(root)}/items/Export-PLAN.txt`]) {
+      assert.deepEqual(answered(await titleSend({ tool, plans: [plan] })), RECORDED, `${tool}: ${plan}`);
+    }
+  }
+  // the text is fixed words, shown here by setting the rule to enforce: no title, no path, no item id
+  const r = await titleSend({ plans: ['docs/Export-PLAN.md'], mode: 'keep', home: homeWith({ 'commit-guard': { mode: 'log', rules: { 'title-approval': 'enforce' } } }) });
+  assert.equal(problem(r, 'deny', 'title-approval'), '');
+  const text = r.decision.permissionDecisionReason;
+  for (const part of ['is only a title', 'an item approves its plan file', 'tools/approve-work/approve-work.mjs', '--plan <plan file>', '--quote "<owner words>"']) assert.ok(text.includes(part), `${part}: ${text}`);
+  const row = r.log.find((l) => l.rule === 'title-approval');
+  for (const hidden of ['Export', '042']) assert.ok(!text.includes(hidden) && !row.reason.includes(hidden), `${hidden}: ${text}`);
+});
+
+test('title of an item: a plan file is not recorded, nor a title beside a plan file', async () => {
+  assert.deepEqual(answered(await titleSend()), RECORDED, 'control');
+  const files = [PLAN, '//wsl.localhost/Ubuntu/home/me/items/Export-PLAN.md', `${fwd(root)}/items/EXPORT-PLAN.MD`,
+    ...(process.platform === 'win32' ? [PLAN.replace(/\//g, '\\')] : [])];
+  for (const file of files) assert.deepEqual(answered(await titleSend({ plans: [file] })), NOTHING, file);
+  for (const plans of [[TITLE, PLAN], [PLAN, TITLE]]) assert.deepEqual(answered(await titleSend({ plans })), NOTHING, String(plans));
+});
+
+test('title of an item: a session with no item is not recorded, nor a subagent', async () => {
+  assert.deepEqual(answered(await titleSend()), RECORDED, 'control');
+  for (const state of [null, '{}']) assert.deepEqual(answered(await titleSend({ state })), NOTHING, String(state));
+  assert.deepEqual(answered(await titleSend({ extra: { agent_id: 'a1', agent_type: 'worker' } })), NOTHING, 'subagent');
+});
+
+test('title of an item: a bad state file is no item, and the commit is answered as today', async () => {
+  assert.deepEqual(answered(await titleSend()), RECORDED, 'control');
+  fs.mkdirSync(stateFile('title-folder'), { recursive: true });
+  for (const [label, opts] of [
+    ['a folder', { session: 'title-folder', state: null }],
+    ['empty', { state: '' }],
+    ['broken JSON', { state: '{"042":' }],
+    ['a list', { state: '["042"]' }],
+    ['over 64 KB', { state: JSON.stringify({ '042': 'x'.repeat(64 * 1024) }) }],
+    ['missing', { state: null }],
+  ]) {
+    const r = await titleSend(opts);
+    // the two rows are those of any commit in a new guard home, with no list of private terms and no account map
+    assert.deepEqual([r.status, r.stderr, r.stdout, r.log.map((l) => `${l.rule} ${l.verdict}`)], [0, '', '', ['private-terms-missing info', 'account info']], label);
+  }
+});
+
+test('title of an item: 21 such commits leave an enforced refusal a refusal, and its allow line with quoted words is taken', async () => {
+  // commit-guard in log mode, as installed: a rule that did not record first would count toward the ceiling of the session
+  const home = homeWith({ 'commit-guard': { mode: 'log' }, 'danger-guard': { mode: 'enforce' } });
+  const session = 'title-many';
+  let last;
+  for (let i = 0; i < 21; i++) last = await titleSend({ session, home, mode: 'keep' });
+  assert.deepEqual([last.status, last.stdout, titleRows(last)], [0, '', Array(21).fill('would-deny')]);
+  const danger = (command) => spawnSync(process.execPath, [DANGER], {
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, cwd: REPO, tool_name: 'Bash', tool_input: { command } }),
+    env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_TEMP_ROOT: SYS },
+    encoding: 'utf8',
+  });
+  const refused = danger('git reset --hard');
+  assert.equal(refused.status, 0, refused.stderr);
+  assert.equal(JSON.parse(refused.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  const taken = danger(allowLine('reset-hard', 'the owner said "throwaway work"', 'git reset --hard'));
+  assert.deepEqual([taken.status, taken.stdout], [0, ''], taken.stderr);
+});
+
+test('title of an item: the recorded row says how to approve the plan file', async () => {
+  const row = (await titleSend()).log.find((l) => l.rule === 'title-approval');
+  assert.match(row.reason, /approve-work.*--plan/);
+  assert.match(row.reason, /add --plan <plan file>.*--quote/);
+});
+
+test('title of an item: its allow line is taken only with quoted words, and does not pass the limit of refusals', async () => {
+  const commit = 'git commit -m "feat: x"';
+  const line = (reason) => allowLine('title-approval', reason, commit);
+  const quoted = line('the owner said "keep the title"');
+  for (const reason of ['the owner said so', '"<owner words>"']) assert.deepEqual(answered(await titleSend({ command: line(reason) })), RECORDED, reason);
+  assert.deepEqual(answered(await titleSend({ command: quoted })), [0, '', ['allow']]);
+  const enforced = () => homeWith({ 'commit-guard': { mode: 'log', rules: { 'title-approval': 'enforce' } } });
+  const refused = await titleSend({ mode: 'keep', home: enforced() });
+  assert.equal(problem(refused, 'deny', 'title-approval'), '');
+  const text = refused.decision.permissionDecisionReason;
+  assert.ok(text.includes('# kaizen-allow title-approval: "<owner words>"'), text);
+  assert.doesNotMatch(text, /<reason>/);
+  const home = enforced();
+  fs.mkdirSync(path.join(home, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'state', 'guards-title-limit.json'), JSON.stringify({ denies: 10, hits: { 'commit-guard|main|title-approval': 10 } }));
+  const braked = await titleSend({ session: 'title-limit', command: quoted, mode: 'keep', home });
+  assert.equal(problem(braked, 'deny', 'title-approval'), '');
+  assert.match(braked.decision.permissionDecisionReason, /title-approval 3 or more times/);
+});
+
+test('title of an item: a damaged until beside a live entry does not stop the commit', async () => {
+  const entry = { repo: REPO, branch: 'feat/x', plan: PLAN, until: '2999-12-31' };
+  const r = await titleSend({ approved: [entry, { ...entry, until: { toString: 1, valueOf: 1 } }] });
+  assert.deepEqual(answered(r), NOTHING, r.stderr);
+});
+
+const LIVE = '2999-12-31';
+const WITH_TITLE = { repo: REPO, branch: 'feat/x', plan: TITLE, until: LIVE };
+
+test('title of an item: a plan file whose entry is expired, or is of another branch or repository, does not stand for the live title', async () => {
+  for (const [label, other] of [
+    ['expired', { repo: REPO, branch: 'feat/x', plan: PLAN, until: '2000-01-01' }],
+    ['another branch', { repo: REPO, branch: 'feat/y', plan: PLAN, until: LIVE }],
+    ['another repository', { repo: BAD, branch: 'feat/x', plan: PLAN, until: LIVE }],
+  ]) {
+    for (const approved of [[WITH_TITLE, other], [other, WITH_TITLE]]) assert.deepEqual(answered(await titleSend({ approved })), RECORDED, label);
+  }
+});
+
+test('title of an item: with no live approval only unapproved-work speaks', async () => {
+  for (const approved of [null, [], [{ ...WITH_TITLE, until: '2000-01-01' }], [{ ...WITH_TITLE, branch: 'feat/y' }]]) {
+    const r = await titleSend({ approved });
+    assert.equal(problem(r, 'deny', 'unapproved-work'), '');
+    assert.deepEqual(titleRows(r), [], JSON.stringify(approved));
+  }
+});
+
+test('title of an item: an entry with no plan text is a title and breaks nothing', async () => {
+  for (const plan of [undefined, null, 7, '']) assert.deepEqual(answered(await titleSend({ plans: [plan] })), RECORDED, String(plan));
+});
+
+test('title of an item: a path that holds .md but does not end in it is a title', async () => {
+  for (const plan of [`${PLAN}.bak`, `${PLAN} second part`]) assert.deepEqual(answered(await titleSend({ plans: [plan] })), RECORDED, plan);
+});
+
+test('title of an item: the second commit of a line is judged by its own approval', async () => {
+  const approved = [{ repo: BAD, branch: 'feat/x', plan: PLAN, until: LIVE }, WITH_TITLE];
+  const one = (repo) => `git -C ${q(repo)} commit -m "feat: x"`;
+  assert.deepEqual(answered(await titleSend({ approved, command: one(BAD) })), NOTHING);
+  assert.deepEqual(answered(await titleSend({ approved, command: `${one(BAD)} && ${one(REPO)}` })), RECORDED);
+});
+
+test('title of an item: a repository inside WSL is judged by the form of its approval too', async () => {
+  const session = 'title-wsl';
+  nameItem(session, ITEM);
+  const go = (plan) => wslSend('', { approved: [{ repo: unc(REPO), branch: 'feat/x', plan, until: LIVE }], env: { TEMP: TEMPS, TMP: TEMPS, TMPDIR: TEMPS },
+    raw: { hook_event_name: 'PreToolUse', session_id: session, cwd: REPO, tool_name: 'Bash', tool_input: { command: `${WSL} -C ${lx(REPO)} commit -m "feat: x"` } } });
+  assert.deepEqual(answered(await go(TITLE)), RECORDED);
+  assert.deepEqual(answered(await go('//wsl.localhost/Ubuntu/home/me/items/Export-PLAN.md')), NOTHING);
+});
+
+test('title of an item: the file the item hook writes is the one the guard reads', async () => {
+  const items = path.join(root, 'title-items');
+  fs.mkdirSync(path.join(items, '042 - Sample'), { recursive: true });
+  const hook = fileURLToPath(new URL('../item-context/item-context.mjs', import.meta.url));
+  const session = 'title/real session';
+  const r = spawnSync(process.execPath, [hook], { input: JSON.stringify({ session_id: session, prompt: 'status of 042' }), encoding: 'utf8',
+    env: { ...process.env, TEMP: TEMPS, TMP: TEMPS, TMPDIR: TEMPS, KAIZEN_ITEMS_ROOT: items } });
+  assert.deepEqual([r.status, r.stdout !== ''], [0, true], r.stderr);
+  assert.deepEqual(answered(await titleSend({ session, state: null })), RECORDED);
 });
