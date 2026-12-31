@@ -34,6 +34,9 @@
 //      counts it. Its failures still count.
 //      A session stays when this cannot be told: a hook log does not read in full, or the run log of its profile (both,
 //      for a session found in both) starts after its first event, or there is none, so its lines may have rotated away.
+//   R1g a session trigger is covered by the mod heartbeat of its own session in the whole store: the mod writes it when
+//      the session starts, which can be before the window the session is still prompted in. With no heartbeat in the
+//      window, that older one dates the component.
 //   D4  an uncovered trigger older than the oldest kept run line (both run files, whole log) cannot be judged for runs
 //      evidence: the log may have rotated its run away, so DORMANT would be a guess. A run within maxAgeDays drops it
 //      (live); without one the component is STALE-TRIGGER, counted apart, and does not fail the check. A missed trigger
@@ -42,6 +45,9 @@
 //      the window, else IDLE-BY-DESIGN, never DORMANT. It is UNKNOWN, as without the class, when the entry is wrong
 //      (incomplete, an invalid setting), a hook's settings.json cannot be read, or a failure source cannot be fully read
 //      and no failure was kept. A class without a reason or an unknown class stops the check.
+//   JOBS a map entry may name the daily jobs that run the component ("jobs": ["F63"]): a job that a line of the daily
+//      runner, in the run log of either profile, reports as ok or found is a run at the time of that line, beside what
+//      the evidence shows. A name checks/schedule.json does not have, or jobs that is no list of names, is UNKNOWN.
 //   PROFILES the default profile and, when <home>/.claude-worker exists, the worker profile: transcripts, run, guard
 //      and instruction logs, heartbeats and mod data of both, merged by component. A hook failure and a settings matcher
 //      are judged with the settings.json of the profile whose transcript produced the event, and D4 with its log. For a
@@ -74,6 +80,7 @@ import { execFileSync } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { profileHomes, projectsOf, scan } from './liveness-scan.mjs';
+import { loadTable } from './schedule.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DAY = 864e5;
@@ -186,13 +193,14 @@ function eachLine(file, fn) {
 // smaller than an object per line. An older line matters only as the first run of its component (evidenceSince, a run rotated
 // away) or as the run of a rejected or timed-out call, so any other old line is skipped unparsed. Equal strings are stored once:
 // one call leaves a line per guard. Returns rows(component), the time of the first run of any component, the rejected calls
-// logged and linesOf(call), which holds more of each line but only for the calls in `timedOut`: the logs are far too long to
-// keep that for every line.
+// logged, linesOf(call), which holds more of each line but only for the calls in `timedOut`, and jobRows(names), the runs
+// of those jobs as the lines of the daily runner report them: the logs are far too long to keep that for every line.
 // Every session a line names, however old, is taken out of `silent`, but by a line of the turns command: any session can run it.
 function readRuns(dir, cutoff, rejected, timedOut, silent) {
   const runs = new Map(); // component -> { time, session, id }
   const oldest = new Map(); // component -> its earliest run before the cutoff
   const logged = new Set();
+  const ended = []; // { job, _t } for each job of a daily line that ran to its end
   const ofTimedOut = new Map([...timedOut].map((key) => [key, []])); // call -> { component, _t, ms, queue } per line
   const wanted = (call) => rejected.has(call) || timedOut.has(call); // its old lines are read too
   const strings = new Map();
@@ -219,6 +227,7 @@ function readRuns(dir, cutoff, rejected, timedOut, silent) {
     const key = `${r.session}\0${r.toolUseId}`;
     if (rejected.has(key)) logged.add(key);
     ofTimedOut.get(key)?.push({ component: r.component, _t: r._t, ms: r.ms, queue: r.queue });
+    if (r.component === 'daily' && Array.isArray(r.jobs)) for (const j of r.jobs) if (j?.status === 'ok' || j?.status === 'found') ended.push({ job: once(j.id), _t: r._t });
     const run = { _t: r._t, session: once(r.session), id: once(r.toolUseId) };
     if (run._t >= cutoff) add(r.component, run); else if (!(oldest.get(r.component)?._t <= run._t)) oldest.set(r.component, run);
   });
@@ -227,7 +236,8 @@ function readRuns(dir, cutoff, rejected, timedOut, silent) {
     const c = runs.get(component);
     return c ? c.time.map((t, i) => ({ _t: t, session: c.session[i], id: c.id[i] })) : [];
   };
-  return { rows, first, logged, linesOf: (call) => ofTimedOut.get(call) ?? [] };
+  const jobRows = (names) => ended.filter((e) => names.includes(e.job)).map((e) => ({ _t: e._t, session: '', id: null }));
+  return { rows, first, logged, linesOf: (call) => ofTimedOut.get(call) ?? [], jobRows };
 }
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { throw new Error(`${path.basename(file)}: ${e.message}`); } };
 const listDir = (dir) => { try { return fs.readdirSync(dir); } catch (e) { if (e.code === 'ENOENT') return []; throw new Error(`${path.basename(dir)}: ${e.message}`); } };
@@ -350,8 +360,22 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     }
   } catch { /* the component that needs that source reports it */ }
 
-  // Run evidence for one component: rows { _t, session, id }.
+  // The daily jobs that run a component, as its map entry names them.
+  const jobsOf = (spec) => {
+    if (!Array.isArray(spec.jobs) || !spec.jobs.every((j) => typeof j === 'string')) throw mapError('jobs is not a list of job names');
+    const table = source('schedule', () => loadTable());
+    const unknown = spec.jobs.find((j) => !Object.hasOwn(table, j));
+    if (unknown !== undefined) throw mapError(`job "${unknown}" is not in checks/schedule.json`);
+    return spec.jobs;
+  };
+  // Run evidence for one component: rows { _t, session, id }. A job the daily runner ran adds to what its evidence shows.
   const evidenceRows = (id, spec) => {
+    const rows = ownRows(id, spec);
+    if (spec.jobs === undefined) return rows;
+    const names = jobsOf(spec);
+    return rows.concat(win(runLogs().flatMap((l) => l.jobRows(names))));
+  };
+  const ownRows = (id, spec) => {
     const [kind, arg] = split(spec.evidence);
     const [type, name] = split(id);
     if (kind === 'runs' || kind === 'runs-session') return win(runLogs().flatMap((l) => l.rows(arg || name)));
@@ -552,11 +576,9 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     let noSettings = false; // a worker settings.json was needed and cannot be read
     const attempt = (fn, fallback = []) => { try { return fn(); } catch (e) { unknown.add(e.message); inMap ||= e.inMap === true; noSettings ||= e.settings === true; return fallback; } };
     const rows = attempt(() => evidenceRows(id, spec));
+    const everyRow = () => { wide = true; try { return evidenceRows(id, spec); } finally { wide = false; } };
     // A cut date later than the first evidence row would hide the misses before it: that row must not exist.
-    const first = since === undefined ? Infinity : attempt(() => {
-      wide = true;
-      try { return evidenceRows(id, spec).reduce((m, r) => Math.min(m, r._t), Infinity); } finally { wide = false; }
-    }, Infinity);
+    const first = since === undefined ? Infinity : attempt(() => everyRow().reduce((m, r) => Math.min(m, r._t), Infinity), Infinity);
     if (first < since) unknown.add(`evidenceSince ${new Date(since).toISOString()} is later than its first evidence row ${new Date(first).toISOString()}`);
     const broken = [];
     let unread = false; // a failure source could not be fully read
@@ -567,7 +589,15 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     const latest = (list) => list.reduce((m, r) => Math.max(m, r._t), -Infinity);
     const isRecent = (t) => t !== -Infinity && Math.floor((now - t) / DAY) <= spec.maxAgeDays;
     const used = [];
-    const missing = trig.length ? uncovered(spec, trig, rows, used) : [];
+    // A heartbeat is written when its session starts, which can be before the window of a session still prompted inside it:
+    // each prompted session is answered by its own heartbeat, however old, and by no other.
+    let answers = rows;
+    if (spec.evidence === 'mod-heartbeat' && split(spec.trigger)[0] === 'session') {
+      const prompted = new Set(trig.map((t) => t.session));
+      answers = attempt(() => everyRow().filter((r) => prompted.has(r.session)));
+      used.push(...answers);
+    }
+    const missing = trig.length ? uncovered(spec, trig, answers, used) : [];
     const last = latest([...rows, ...used]);
     // D4: a trigger before the first kept run line cannot be judged, its run line may have rotated away. Each profile's
     // log rotates on its own, so a trigger is held against the log of the profile that produced it. One of a session in

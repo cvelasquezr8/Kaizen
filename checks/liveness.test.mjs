@@ -1833,3 +1833,142 @@ test('the shipped map marks exactly the on-demand components idle by design, eac
     assert.match(s.reason ?? '', /^needed only [^\r\n]+$/, id);
   }
 });
+
+// A session writes its heartbeat when it starts and can be prompted days later, so the window can leave the prompt inside
+// and the heartbeat of the same session just outside.
+const BEAT_COMPS = ['mod:item-tasks'];
+const BEAT_MAP = { 'mod:item-tasks': { trigger: 'session', evidence: 'mod-heartbeat', maxAgeDays: 7 } };
+const JUST_OUTSIDE = days(7) + hours(5);
+const beatAsked = (session, ago = hours(3)) => [{ type: 'user', sessionId: session, timestamp: iso(ago), uuid: `p-${session}`, message: { role: 'user', content: 'hello' } }];
+const beats = (entries) => ({ 'item-tasks_inline-abc.json': Object.fromEntries(entries.map(([session, ago]) => [`heartbeat:${session}`, { time: iso(ago) }])) });
+const beatWorld = (transcripts, entries) => world({ comps: BEAT_COMPS, triggers: BEAT_MAP, transcripts, store: beats(entries) });
+const beatRun = (transcripts, entries) => run(beatWorld(transcripts, entries));
+const beatLive = (ago) => `OK liveness-mod:item-tasks: live (last ${dateOf(ago)})`;
+const beatMissing = (session) => `DORMANT liveness-mod:item-tasks: trigger ${session} at ${dateOf(hours(3))} has no run (owner: none)`;
+// The control of the negative cases: the same kind of heartbeat does cover its own session.
+const assertOwnCovers = async () => {
+  const r = await beatRun({ sa: beatAsked('sa') }, [['sa', JUST_OUTSIDE]]);
+  assert.equal(lineOf(r, 'mod:item-tasks'), beatLive(JUST_OUTSIDE));
+  assert.equal(r.ok, true);
+};
+
+test('own heartbeat: one older than the window covers a prompt of the same session inside it', async () => {
+  await assertOwnCovers();
+  const old = await beatRun({ sa: beatAsked('sa') }, [['sa', days(30)]]);
+  assert.equal(lineOf(old, 'mod:item-tasks'), beatLive(days(30)));
+  // With a heartbeat in the window, that one is still the last run.
+  const both = await beatRun({ sa: beatAsked('sa'), sb: beatAsked('sb') }, [['sa', JUST_OUTSIDE], ['sb', hours(3)]]);
+  assert.equal(lineOf(both, 'mod:item-tasks'), beatLive(hours(3)));
+});
+
+test('own heartbeat: that of another session covers nothing, old or new, and the session is named', async () => {
+  await assertOwnCovers();
+  for (const ago of [JUST_OUTSIDE, hours(3)]) {
+    const r = await beatRun({ sb: beatAsked('sb') }, [['sa', ago]]);
+    assert.equal(lineOf(r, 'mod:item-tasks'), beatMissing('sb'));
+    assert.equal(r.ok, false);
+  }
+  const beside = await beatRun({ sa: beatAsked('sa'), sb: beatAsked('sb') }, [['sa', JUST_OUTSIDE]]);
+  assert.equal(lineOf(beside, 'mod:item-tasks'), beatMissing('sb'));
+});
+
+test('own heartbeat: a prompted session with none at all is DORMANT and named', async () => {
+  await assertOwnCovers();
+  const r = await beatRun({ sa: beatAsked('sa') }, []);
+  assert.equal(lineOf(r, 'mod:item-tasks'), beatMissing('sa'));
+  assert.equal(r.counts.dormant, 1);
+});
+
+test('own heartbeat: with no prompt in the window an older one is no trigger and makes nothing live', async () => {
+  await assertOwnCovers();
+  for (const transcripts of [{}, { sa: beatAsked('sa', JUST_OUTSIDE) }]) {
+    const r = await beatRun(transcripts, [['sa', JUST_OUTSIDE]]);
+    assert.equal(lineOf(r, 'mod:item-tasks'), 'DORMANT liveness-mod:item-tasks: trigger not yet met and no run in the last 7 days (last: none) (owner: none)');
+  }
+});
+
+test('own heartbeat: a session of the worker profile is covered by its own older heartbeat there', async () => {
+  const both = (entries) => {
+    const w = beatWorld({ sa: beatAsked('sa') }, [['sa', JUST_OUTSIDE]]);
+    const worker = path.join(w.home, '.claude-worker');
+    put(path.join(worker, 'projects', 'p', 'sw.jsonl'), jsonl(beatAsked('sw')));
+    for (const [file, obj] of Object.entries(beats(entries))) put(path.join(worker, 'plugins', 'store', file), JSON.stringify(obj));
+    return run(w);
+  };
+  const covered = await both([['sw', JUST_OUTSIDE]]);
+  assert.equal(lineOf(covered, 'mod:item-tasks'), beatLive(JUST_OUTSIDE));
+  assert.match(covered.summary, /, 2 profiles read /);
+  assert.equal(lineOf(await both([]), 'mod:item-tasks'), beatMissing('sw'));
+});
+
+// The daily runner starts some components itself, so no session ever types that run: the runner's line in the run log
+// names each job it ran and how the job ended.
+const JOB_COMPS = ['check:doctor', 'tool:engram-backup'];
+const JOB_MAP = (doctor = {}) => ({
+  'check:doctor': { trigger: 'none', evidence: 'scan:run', maxAgeDays: 7, jobs: ['F67'], ...doctor },
+  'tool:engram-backup': { trigger: 'none', evidence: 'scan:run', maxAgeDays: 7, jobs: ['F63'] },
+});
+const daily = (ago, jobs) => ({ time: iso(ago), session: '', component: 'daily', toolUseId: null, ms: 40, verdict: 'ok', ...(jobs && { jobs: jobs.map(([id, status]) => ({ id, status, ms: 30 })) }) });
+const doctorTyped = (ago) => ({ [S]: [use('d1', 'Bash', { command: 'node D:/K/checks/doctor.mjs' }, ago), res('d1', 'ok', ago - 1000)] });
+const jobWorld = ({ runs = [], transcripts = {}, triggers = JOB_MAP() } = {}) => world({ comps: JOB_COMPS, triggers, logs: { runs }, transcripts });
+const jobRun = (o) => run(jobWorld(o));
+const liveAt = (id, ago) => `OK liveness-${id}: live (last ${dateOf(ago)})`;
+const neverRan = (id) => `DORMANT liveness-${id}: trigger not yet met and no run in the last 7 days (last: none) (owner: none)`;
+const assertNeverRan = (r) => { for (const id of JOB_COMPS) assert.equal(lineOf(r, id), neverRan(id)); };
+// The control of the cases that must count nothing: a job that ended is a run.
+const assertJobCounts = async () => {
+  const r = await jobRun({ runs: [daily(days(2), [['F63', 'ok'], ['F67', 'ok']])] });
+  for (const id of JOB_COMPS) assert.equal(lineOf(r, id), liveAt(id, days(2)));
+  assert.equal(r.ok, true);
+};
+
+test('daily job: an ended job counts, ok and found, and the newest of job and typed run is the last run', async () => {
+  await assertJobCounts();
+  const found = await jobRun({ runs: [daily(days(2), [['F63', 'found'], ['F67', 'found']])] });
+  for (const id of JOB_COMPS) assert.equal(lineOf(found, id), liveAt(id, days(2)));
+  const jobNewer = await jobRun({ runs: [daily(days(1), [['F67', 'ok']])], transcripts: doctorTyped(days(3)) });
+  assert.equal(lineOf(jobNewer, 'check:doctor'), liveAt('check:doctor', days(1)));
+  const typedNewer = await jobRun({ runs: [daily(days(3), [['F67', 'ok']])], transcripts: doctorTyped(days(1)) });
+  assert.equal(lineOf(typedNewer, 'check:doctor'), liveAt('check:doctor', days(1)));
+  const worker = await run(addWorker(jobWorld(), { logs: { runs: [daily(days(2), [['F67', 'ok']])] } }));
+  assert.equal(lineOf(worker, 'check:doctor'), liveAt('check:doctor', days(2)));
+});
+
+test('daily job: a run typed in a session still counts beside the named job', async () => {
+  await assertJobCounts();
+  const r = await jobRun({ runs: [daily(days(1), [['F67', 'failed']])], transcripts: doctorTyped(days(2)) });
+  assert.equal(lineOf(r, 'check:doctor'), liveAt('check:doctor', days(2)));
+});
+
+test('daily job: a failed job, another job, a line with no jobs and a job older than the window are no run', async () => {
+  await assertJobCounts();
+  assertNeverRan(await jobRun({ runs: [daily(days(1), [['F63', 'failed'], ['F67', 'failed']])] }));
+  assertNeverRan(await jobRun({ runs: [daily(days(1), [['F68', 'ok']]), daily(days(1), []), daily(days(1))] }));
+  assertNeverRan(await jobRun({ runs: [{ ...daily(days(1), [['F63', 'ok'], ['F67', 'ok']]), component: 'turns' }] }));
+  assertNeverRan(await jobRun({ runs: [daily(days(10), [['F63', 'ok'], ['F67', 'ok']])] }));
+  const other = await jobRun({ runs: [daily(days(1), [['F63', 'ok']])] });
+  assert.equal(lineOf(other, 'check:doctor'), neverRan('check:doctor'));
+});
+
+test('daily job: a result an install wrote, with no job in the run log, is no run', async () => {
+  await assertJobCounts();
+  const w = jobWorld();
+  for (const id of ['F63', 'F67']) put(path.join(w.home, '.claude', 'kaizen', 'state', 'schedule', `${id}.json`), JSON.stringify({ schema: 1, id, status: 'ok', at: iso(hours(2)), summary: 'installed', named: [], artifact: null }));
+  assertNeverRan(await run(w));
+});
+
+test('daily job: an unknown job name or a value that is no list of names is UNKNOWN, and the shipped names exist', async () => {
+  await assertJobCounts();
+  const runs = [daily(days(2), [['F67', 'ok']])];
+  for (const jobs of [['F67', 'F999'], 'F67', [67], { F67: true }, null]) {
+    const r = await jobRun({ runs, triggers: JOB_MAP({ jobs }) });
+    assert.equal(state(r, 'check:doctor'), 'UNKNOWN', JSON.stringify(jobs));
+    assert.equal(r.ok, false);
+  }
+  const unknown = await jobRun({ runs, triggers: JOB_MAP({ jobs: ['F999'] }) });
+  assert.match(lineOf(unknown, 'check:doctor'), /F999.*checks\/schedule\.json/);
+  const table = JSON.parse(fs.readFileSync(path.join(HERE, 'schedule.json'), 'utf8'));
+  const named = Object.entries(shipped()).filter(([, s]) => s.jobs !== undefined);
+  assert.deepEqual(named.map(([id, s]) => [id, s.jobs]), [['check:doctor', ['F67']], ['tool:engram-backup', ['F63']]]);
+  for (const [, s] of named) for (const job of s.jobs) assert.ok(Object.hasOwn(table, job), job);
+});
