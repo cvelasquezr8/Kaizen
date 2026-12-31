@@ -1219,6 +1219,75 @@ test('own handoff: a call with no result yet counts for 10 minutes, and one whos
   assert.deepEqual(bothRules(t, redirect, { ...times, until: 'no time', preload: changedAtTime(start) }), notOwn(times.crossed));
 });
 
+// What several calls on one handoff make each rule decide, the crossing of the rule handoff at minute 1. build gives the lines
+// of the calls on that file, and the files of the handoffs were last changed at the given minute.
+const severalCalls = (t, build, minute) => {
+  const decided = (file, before) => {
+    const w = world(t);
+    const at = file(w.dir);
+    silent(w.stop({ real: true, lines: [...before, ...build(at)], preload: changedAtTime(Date.parse(when(minute)))(w) }));
+    return w.made();
+  };
+  return { archive: decided(note, []), handoff: decided(handoff, [over(1)]) };
+};
+const bash = (minute, command, how) => call(minute, 'Bash', { command }, how);
+const inFolder = (file, command) => `cd '${path.dirname(file)}' && ${command}`;
+
+test('own handoff: one this session wrote still counts after its own later command changed it, failed or from inside the folder', (t) => {
+  const wroteThen = (last, how) => severalCalls(t, (file) => [...bash(2, `echo x > '${file}'`), ...bash(5, last(file), how)], 5);
+  assert.deepEqual([
+    wroteThen((file) => `echo y >> '${file}'; grep -c TODO '${file}'`, { failed: true }),
+    wroteThen((file) => inFolder(file, `sed -i s/a/b/ ${path.basename(file)}`)),
+  ], [OWN, OWN]);
+});
+
+test('own handoff: a first write that ends in a check that fails counts with a later command that works and names the file', (t) => {
+  const then = (later) => severalCalls(t, (file) => [...bash(2, `echo x > '${file}'; grep -c TODO '${file}'`, { failed: true }), ...bash(5, later(file))], 2);
+  assert.deepEqual([then((file) => `cat '${file}'`), then((file) => `git add '${file}'`)], [OWN, OWN]);
+});
+
+test('own handoff: a command that failed counts for nothing alone, and for a crossing not with one that worked before it', (t) => {
+  const write = (file) => bash(2, `echo x > '${file}'`, { failed: true });
+  assert.deepEqual(severalCalls(t, write, 2), { archive: [], handoff: notOwn(1).handoff });
+  assert.deepEqual(severalCalls(t, (file) => [...bash(0, `cat '${file}'`), ...write(file)], 2), { archive: [ARCHIVE_LINE], handoff: notOwn(1).handoff });
+});
+
+test('own handoff: reads by the full name and by the bare name, changed later by another session, are taken by neither rule', (t) => {
+  const read = (file) => [...bash(2, `cat '${file}'`), ...bash(5, inFolder(file, `cat ${path.basename(file)}`)), ...bash(8, `grep -c TODO '${file}'`, { failed: true })];
+  assert.deepEqual(severalCalls(t, read, 30), notOwn(1));
+});
+
+test('own handoff: a later sed -i on a pattern is not counted, the limit that the header names', (t) => {
+  assert.deepEqual(severalCalls(t, (file) => [...bash(2, `echo x > '${file}'`), ...bash(5, inFolder(file, 'sed -i s/a/b/ *.md'))], 5), notOwn(1));
+});
+
+test('own handoff: of several calls on one handoff each is judged by its own time and result', (t) => {
+  const read = (file, minute, how) => bash(minute, `cat '${file}'`, how);
+  const write = (file, minute) => bash(minute, `echo x > '${file}'`);
+  assert.deepEqual(severalCalls(t, (file) => [...read(file, 2), ...write(file, 5)], 5), OWN, 'read, then written');
+  assert.deepEqual(severalCalls(t, (file) => [...write(file, 5), ...read(file, 8)], 5), OWN, 'written, then read');
+  // Two calls of one reply: the read ends first, and the file changes while the other one still runs.
+  assert.deepEqual(severalCalls(t, (file) => {
+    const [first, ended] = read(file, 2, { until: 3 });
+    const [second, last] = bash(2, 'npm run handoffs/build', { until: 9 });
+    return [first, second, ended, last];
+  }, 6), notOwn(1), 'changed after the read ended');
+});
+
+test('own handoff: the decision line of archive names the time of the call, that of the change and whether the call had a result', (t) => {
+  const decisionOf = (lines) => {
+    const w = world(t);
+    silent(w.stop({ real: true, lines: lines(note(w.dir)), preload: changedAtTime(Date.parse(when(3)))(w) }));
+    const [{ time, ...fields }, ...others] = w.decisions();
+    assert.deepEqual(others, []);
+    return fields;
+  };
+  const write = (file) => bash(2, `echo x > '${file}'`, { until: 4 });
+  const fields = { session: 'sess-1', caller: 'main', guard: 'session-check', rule: 'archive', verdict: 'would-deny', hatch: null, allowlist: null, reason: `F62 in ${ALPHA}: ${unarchived}`, item: ALPHA, serves: 'F62', cause: 'handoff-written', called: when(2), changed: when(3) };
+  assert.deepEqual(decisionOf(write), { ...fields, ended: 'result' });
+  assert.deepEqual(decisionOf((file) => write(file).slice(0, 1)), { ...fields, ended: 'no-result' });
+});
+
 // The rule of the memory server, on the hook of this checkout: the transcript carries the calls of the server and the lists of
 // the servers that failed, and the profile and the fallback folder are scratch.
 const FALLBACK = 'C:/Kaizen/tools/memory-fallback/memory-fallback.mjs';
