@@ -1653,7 +1653,7 @@ test('the shipped skill-eval entry is idle by design until the tool runs', async
   assert.equal(state(await evaluation({ [S]: used }), id), 'OK');
 });
 
-const ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback', 'tool:skill-eval'];
+const ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:brain-impact', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback', 'tool:skill-eval'];
 test('the shipped map marks exactly the on-demand components idle by design, each with a one-line reason', () => {
   const classed = Object.entries(shipped()).filter(([, s]) => s.class !== undefined);
   assert.deepEqual(classed.map(([id]) => id).sort(), ON_DEMAND);
