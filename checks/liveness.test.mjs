@@ -1825,7 +1825,11 @@ test('the shipped skill-eval entry is idle by design until the tool runs', async
   assert.equal(state(await evaluation({ [S]: used }), id), 'OK');
 });
 
-const ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback', 'tool:skill-eval'];
+const EARLIER_ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback', 'tool:skill-eval'];
+// Their occasion is rare (a hub mode that is ordered, a view of hub panes, a Codex account to look at, a skill from
+// outside), so a week without one says nothing about whether they work.
+const RARE_OCCASION = ['skill:hub-orquestador', 'skill:hub-paralelo', 'tool:codex-account', 'tool:hub-viewer', 'tool:skill-scan'];
+const ON_DEMAND = [...EARLIER_ON_DEMAND, ...RARE_OCCASION].sort();
 test('the shipped map marks exactly the on-demand components idle by design, each with a one-line reason', () => {
   const classed = Object.entries(shipped()).filter(([, s]) => s.class !== undefined);
   assert.deepEqual(classed.map(([id]) => id).sort(), ON_DEMAND);
@@ -2068,3 +2072,48 @@ for (const [how, cause] of [['missing', 'Cannot find module .*schedule\\.mjs.*']
     assert.equal(out.length, 2, r.stdout);
   });
 }
+
+// One real use of each, as a session records it.
+const RARE_USES = {
+  'skill:hub-orquestador': ['Skill', { skill: 'hub-orquestador' }],
+  'skill:hub-paralelo': ['Skill', { skill: 'hub-paralelo' }],
+  'tool:codex-account': ['Bash', { command: 'node tools/codex-account/codex-account.mjs read --home h' }],
+  'tool:hub-viewer': ['Bash', { command: 'node tools/hub-viewer/home.mjs --root items' }],
+  'tool:skill-scan': ['Bash', { command: 'node tools/skill-scan/skill-scan.mjs scan folder' }],
+};
+// The five alone, with their shipped entries, on a machine whose only use of each was `ago` ms before now.
+const rareWorld = (ago) => world({
+  comps: RARE_OCCASION,
+  triggers: Object.fromEntries(RARE_OCCASION.map((id) => [id, shipped()[id]])),
+  transcripts: { [S]: RARE_OCCASION.flatMap((id, i) => [use(`k${i}`, ...RARE_USES[id], ago), res(`k${i}`, 'ok', ago - 1000)]) },
+});
+
+test('on demand: with no use in the window each reads idle by design with its reason and none counts as dormant', async () => {
+  const r = await run(rareWorld(days(20)));
+  for (const id of RARE_OCCASION) assert.equal(lineOf(r, id), `IDLE-BY-DESIGN liveness-${id}: ${shipped()[id].reason}`);
+  assert.equal(r.counts['idle-by-design'], RARE_OCCASION.length);
+  assert.equal(r.counts.dormant, 0);
+  assert.equal(r.ok, true);
+});
+
+test('on demand: with a use in the window each reads live', async () => {
+  const r = await run(rareWorld(hours(2)));
+  for (const id of RARE_OCCASION) {
+    assert.equal(shipped()[id].class, 'idle-by-design', id);
+    assert.equal(lineOf(r, id), `OK liveness-${id}: live (last ${dateOf(hours(2))})`);
+  }
+  assert.equal(r.counts.live, RARE_OCCASION.length);
+});
+
+// No skill or tool has a failure source of its own (guard denies and hook failures name hooks, verdicts the judge
+// tripwire), so none of these five can read BROKEN. The rule their class relies on is proven on a hook that carries one
+// of their entries unchanged.
+test('on demand: a failure under one of these entries reads BROKEN, and the class grows by these five only', async () => {
+  const entry = shipped()['tool:skill-scan'];
+  assert.equal(entry.class, 'idle-by-design');
+  const r = await run(g1World({ triggers: { 'hook:g1': entry }, transcripts: { [S]: failedHook('t1', { outcome: 'failed' }) } }));
+  assert.equal(lineOf(r, 'hook:g1'), `BROKEN liveness-hook:g1: "[command hook 2]: failed" on ${onThe(hours(2))} (owner: none)`);
+  assert.equal(r.ok, false);
+  const added = Object.entries(shipped()).filter(([id, s]) => s.class !== undefined && !EARLIER_ON_DEMAND.includes(id));
+  assert.deepEqual(added.map(([id]) => id).sort(), RARE_OCCASION);
+});
