@@ -2,7 +2,8 @@
 // RULES is the table, one entry for each proof: { name, serves, scope?, due(task), missing(task), command(task) }.
 //   name     the rule, also listed under close-check in ../lib/hook-rules.json
 //   serves   the id of the function the rule serves, as F29
-//   scope    'closed' (default): the tasks this session closed, inside the metrics baseline. 'started': the tasks this session
+//   scope    'closed' (default): the tasks this session closed, inside the metrics baseline. 'shell': those it plainly closed
+//            through the shell, each with its closedAt. 'started': the tasks this session
 //            launched a tagged worker for, whatever their state and the baseline.
 //   due      whether the rule applies to the task
 //   missing  a falsy value when the proof is there, else the text of what is missing
@@ -12,9 +13,11 @@
 // is done here for a rule is to turn line ends and other control characters into a blank.
 // The task a rule gets: { id, dir, name, cells, cols, ledger, states, session, kept, gaps }: the cells of its board row and the
 // columns of the board, the ledger rows of the item, the states of all rows, and for a task this session closed its compliance
-// gaps. kept: { get(key), set(key, value) } keeps what a rule found for the next Stops of the session. session (see
+// gaps (reread() drops them after a file they are computed from is written), closedAt, { place, line,
+// minutes } of the last shell call of this session that plainly wrote its row (see closedPlaces), if any, and edited, whether the hook already asks
+// for it after an edit of the board by the file tools. kept: { get(key), set(key, value) } keeps what a rule found for the next Stops of the session. session (see
 // sessionFacts) holds only what this session did, with no call copied from another one: { skillsUsed, shellRuns, startedAt,
-// workerStarts: [{ id, at }], memoryReads: [{ tool, at }], gitFolders }. A folder where git ran inside WSL
+// workerStarts: [{ id, at }], memoryReads: [{ tool, at }], savedAt, the place of the last memory save, gitFolders }. A folder where git ran inside WSL
 // (`wsl ... --exec git`) is not in gitFolders.
 // A missing proof is one line in the decision log (guard close-check), once per session, item, task and rule; in enforce mode
 // it is also a refusal, which comes back at every Stop while the proof is missing.
@@ -27,6 +30,7 @@ import { findColumns, plain } from '../lib/board-rows.mjs';
 import { hookRules, logDecision, withState } from '../lib/guard-core.mjs';
 import { SAFE_ENV } from '../lib/safe-git.mjs';
 import { gitArgs, parse } from '../lib/shell-parse.mjs';
+import { LONGEST } from '../../tools/compliance/close-steps.mjs';
 import {
   auditFiles, contradicts, deliveredIn, errorText, isLensReport, isLinked, kindReports, legacyReports, lensReports, mustRead, readFindings,
   readReport, RECHECK, reportNames, sameWork, shellWord, taskGaps, there, tierOf, verdictRound,
@@ -307,6 +311,9 @@ function hasPanel(task) {
   return (names.includes('panel') && gated('panel')) || names.filter((name) => name.startsWith('panel-') && isLensReport(name)).filter(gated).length >= 3;
 }
 
+// A task this session plainly closed through the shell and that is not already asked for after an edit of the board.
+const claimedByShell = (task) => !task.edited && task.closedAt !== undefined;
+
 export const RULES = [
   {
     name: 'lesson-file',
@@ -382,6 +389,8 @@ export const RULES = [
     due: (task) => Boolean(commitOf(task)) && !readOr(false, () => there(tierFileOf(task))),
     missing: (task) => {
       const why = writeTier(task);
+      // The tier says which reports the task needs, so what was computed without the file is computed again.
+      if (!why) task.reread();
       return why && `the tier file audits/${shellWord(task.id)}-tier.txt, not written: ${why}`;
     },
     command: tierCommand,
@@ -421,6 +430,27 @@ export const RULES = [
       return !rechecked && `a recheck report ${what}: audits/${shellWord(task.id)}-recheck.md`;
     },
     command: (task) => `have the correction checked by the review-validator agent, as the skill requesting-code-review says, and save its report as audits/${shellWord(task.id)}-recheck.md`,
+  },
+  // The two rules of a close made through the shell. After tier-file, which says how many reports a task needs.
+  {
+    name: 'reports',
+    serves: 'F41',
+    scope: 'shell',
+    due: claimedByShell,
+    // The names a report may have are the business of the compliance check alone.
+    missing: (task) => {
+      const kinds = task.gaps.filter((gap) => gap.check === 'reports').map((gap) => /-(\w+)\.md$/.exec(gap.detail)[1]);
+      return kinds.length > 0 && `the audit reports ${kinds.map((kind) => `audits/${shellWord(task.id)}-${kind}.md`).join(' and ')}`;
+    },
+    command: () => 'run the audits of its risk tier with the skill requesting-code-review and save each report under that name',
+  },
+  {
+    name: 'memory-save',
+    serves: 'F59',
+    scope: 'shell',
+    due: claimedByShell,
+    missing: ({ session, closedAt }) => !(session.savedAt >= closedAt.place) && 'a memory save after the call that closed it',
+    command: () => 'call mem_save, or the save of tools/memory-fallback when the memory server is missing',
   },
 ];
 
@@ -497,8 +527,9 @@ function addGitFolders(found, { command, tool }, start) {
 function gitFoldersOf(runs, cwd) {
   const found = new Set();
   for (const run of runs) {
-    // Only a line that names git is parsed, so that a long transcript stays cheap.
-    if (!/git/i.test(run.command)) continue;
+    // Only a line that names git is parsed, so that a long transcript stays cheap, and none so long that the hook could be
+    // stopped before it refuses anything: a folder that was not read is not claimed.
+    if (run.command.length > LONGEST || !/git/i.test(run.command)) continue;
     try {
       addGitFolders(found, run, slashed(path.resolve(run.cwd ?? cwd ?? '.')));
     } catch { /* a line that cannot be parsed adds nothing */ }
@@ -509,6 +540,8 @@ function gitFoldersOf(runs, cwd) {
 // Whether the line ran a search of the memory fallback: a node command, not a text that only names one, and not one right
 // behind `||`, which may never have run.
 function searchesMemory({ command, tool }) {
+  // One too long to parse counts as a search: it may have run, and asking for another would be for nothing.
+  if (command.length > LONGEST) return true;
   try {
     return parse(command, shellOf(tool)).commands.some(({ name, argv }, nth, all) => {
       const at = argv.findIndex((word, i) => i > 0 && !word.startsWith('-'));
@@ -517,6 +550,46 @@ function searchesMemory({ command, tool }) {
   } catch {
     return false;
   }
+}
+
+// The first word after a program that is no option; an option before it may have its value in the next word.
+function verbOf(words) {
+  let i = 0;
+  while (words[i]?.startsWith('-')) i += words[i].includes('=') || words[i + 1] === 'save' ? 1 : 2;
+  return words[i];
+}
+
+// PowerShell keeps what a command answers in a variable written before it, joined to it or not.
+const KEPT = /^(?:\[[^\]\0]*\])?\$[\w:]+\0?\+?=\0?/;
+const RUNNER = /(?:^|[\\/])(?:node|rtk|timeout)(?:\.exe)?$/i;
+
+// The place of the last memory save of a call, on the scale of closedPlaces: the call, then the command in it; -1 with none. A
+// save that may not have run still counts, as one that is missed asks for a second one; only one behind `||` stands before
+// what it stands in for, and the last command of a call that failed saved nothing. call: { pos, failed }, and for a shell run
+// also { command, tool, budget }. A run that the spent budget leaves unread answers -1: the saves are read before the closes,
+// so no close is then read either, and nobody is asked for a save that was not looked at.
+export function placeOfSave({ pos, failed, command, tool, budget }) {
+  if (command === undefined) return failed ? -1 : pos;
+  // Parsing a command of megabytes can outlast the hook, which then refuses nothing at all. One that long is not parsed
+  // and counts as a save that may have run, as one the parser cannot read does.
+  if (command.length > LONGEST) return failed ? -1 : pos + 1;
+  if (budget && !budget.take(command.length)) return -1;
+  let commands;
+  try {
+    ({ commands } = parse(command, shellOf(tool)));
+  } catch {
+    return failed ? -1 : pos + 1;
+  }
+  // The program by its name or path, behind a runner, or a variable of the shell in a call that names it.
+  const saves = ({ argv }, nth) => {
+    const words = tool === 'PowerShell' ? argv.join('\0').replace(KEPT, '').split('\0') : argv;
+    const at = words.findIndex((word) => /(?:^|[\\/])(?:engram(?:\.exe)?|memory-fallback\.mjs)$|^\$\{?\w+\}?$/i.test(word));
+    return (at === 0 || (at > 0 && RUNNER.test(words[0]))) && verbOf(words.slice(at + 1)) === 'save'
+      && !(failed && nth === commands.length - 1);
+  };
+  const last = commands.findLastIndex(saves);
+  if (last < 0) return -1;
+  return pos + (last + (commands[last - 1]?.op === '||' ? -0.5 : 1)) / (commands.length + 1);
 }
 
 // A heredoc: the line that opens it, split around `<<`, its body and the closing word.
@@ -543,13 +616,14 @@ export function writingText(command, tool) {
 // What the rules are told of the session, from what the hook kept of its own calls: shellRuns [{ command, cwd, tool }], the
 // launches with their description and title, and the memory calls that answered, a shell one with its command. A shell line
 // is parsed only when a rule reads what it takes.
-export function sessionFacts({ skillsUsed, shellRuns, startedAt, launches, memoryAnswers, cwd }) {
+export function sessionFacts({ skillsUsed, shellRuns, startedAt, launches, memoryAnswers, savedAt, cwd }) {
   let reads;
   let folders;
   return {
     skillsUsed,
     shellRuns,
     startedAt,
+    savedAt,
     workerStarts: launches.flatMap(({ texts, at }) => {
       const tag = texts.filter((text) => typeof text === 'string').map(parseTag).find(({ task }) => task !== 'untagged');
       return tag ? [{ id: tag.task, at }] : [];
@@ -579,16 +653,18 @@ function idsOn(item) {
 }
 
 // The facts of one task. The row is its done one when it has one.
-function taskOf({ dir, name, cols, ledger }, id, session, closed, kept) {
+function taskOf({ dir, name, cols, ledger, closedAt, edited }, id, session, closed, kept) {
   const rows = cols.rows.filter((row) => idOf(cols, row) === id);
   const cells = rows.find((row) => stateOf(cols, row) === 'done') ?? rows[0];
   let gaps;
   return {
     id, dir, name, cells, cols, ledger, session, kept,
+    closedAt: closedAt?.get(id), edited: Boolean(edited?.has(id)),
+    reread: () => { gaps = undefined; },
     states: cols.rows.map((row) => stateOf(cols, row)),
     // Read only when a rule asks: it is computed from the files of the item.
     get gaps() {
-      return closed ? (gaps ??= taskGaps(dir, id, cols.validator >= 0 ? cells[cols.validator] ?? '' : '', cells.join(' '), ledger, null)) : undefined;
+      return closed || closedAt?.has(id) ? (gaps ??= taskGaps(dir, id, cols.validator >= 0 ? cells[cols.validator] ?? '' : '', cells.join(' '), ledger, null)) : undefined;
     },
   };
 }
@@ -641,9 +717,10 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
     if (!item.cols) return;
     const scopes = {
       closed: item.closed,
+      shell: [...item.closedAt?.keys() ?? []],
       started: launched.filter((id) => held[at].has(id) && held.filter((ids) => ids.has(id)).length === 1),
     };
-    for (const id of new Set([...scopes.closed, ...scopes.started])) {
+    for (const id of new Set([...scopes.closed, ...scopes.shell, ...scopes.started])) {
       const task = taskOf(item, id, session, scopes.closed.includes(id), kept);
       const where = `${shellWord(id)} in ${shellWord(item.name)}`;
       for (const rule of rules) {
@@ -686,7 +763,7 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
           continue;
         }
         try {
-          logDecision({ guard: ENTRY, rule: rule.name, verdict: found.refusal ? 'deny' : 'would-deny', reason: found.reason, session: sessionId, item: item.name, task: id, serves: rule.serves });
+          logDecision({ guard: ENTRY, rule: rule.name, verdict: found.refusal ? 'deny' : 'would-deny', reason: found.reason, session: sessionId, item: item.name, task: id, serves: rule.serves, ...(rule.scope === 'shell' && { line: task.closedAt.line, minutes: task.closedAt.minutes }) });
         } catch (err) {
           notWritten(err);
           try {

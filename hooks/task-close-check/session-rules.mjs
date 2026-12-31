@@ -73,6 +73,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { guardHome, hookRules, loadConfig, logDecision, withState } from '../lib/guard-core.mjs';
+import { LONGEST } from '../../tools/compliance/close-steps.mjs';
 import { errorText, shellWord } from '../../tools/compliance/compliance.mjs';
 import { ladder, LESSON_FILE } from '../../tools/compliance/lesson-file.mjs';
 import { gitArgs, parse } from '../lib/shell-parse.mjs';
@@ -299,6 +300,9 @@ function gitWords({ name, argv, unreadable }) {
 // The commands of a shell line, each with the folder the shell is in there, as far as the text says. A move inside ( ), a
 // pipeline or a wrapper stays there, and ends with it.
 function* placed(command, tool, cwd) {
+  // Parsing a command of megabytes can outlast the hook, which then refuses nothing at all: one that long is not parsed
+  // and adds nothing.
+  if (command.length > LONGEST) return;
   const main = { at: cwd };
   const inner = []; // for each depth, the folder of the ( ), the pipeline or the wrapper the line is in
   for (const c of parse(command, shellOf(tool)).commands) {
