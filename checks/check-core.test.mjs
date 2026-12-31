@@ -32,9 +32,9 @@ function rootWith(mutate) {
   fs.copyFileSync(`${REPO}/checks/check-core.mjs`, `${root}/checks/check-core.mjs`);
   const lines = fs.readFileSync(`${REPO}/CORE.md`, 'utf8').split('\r\n');
   const { first, end } = tableRows(lines);
-  // CORE.md sits a few bytes under its size cap, so a copy that grows would fail the size rule too. Line 5, which no
-  // rule reads, is shortened to leave the room.
-  if (mutate) lines[4] = 'Practice: shortened in this copy.';
+  // CORE.md sits a few bytes under its size cap, so a copy that grows would fail the size rule too. Line 5 is shortened
+  // to leave the room; it keeps the one phrase of it that rule 3 reads.
+  if (mutate) lines[4] = 'Practice: a marked rule binds in full.';
   const out = mutate ? mutate(lines, first, end) || lines : lines;
   fs.writeFileSync(`${root}/CORE.md`, out.join('\r\n'));
   return root;
@@ -95,6 +95,10 @@ function failsRule3(start, fn, missing) {
   assert.match(r.failed[0], /^FAIL 3 required phrases/);
   assert.ok(r.out.includes(missing), r.out);
 }
+
+test('a copy whose line 5 says a marked rule does not bind in full fails rule 3', () => {
+  failsRule3('Practice:', (l) => l.replace('a marked rule binds in full', 'a marked rule does not bind in full'), 'a marked rule binds in full');
+});
 
 test('a copy with the old plan bar fails rule 3', () => {
   failsRule3('- Plan judge:', () => '- Plan judge: a blind model that did not write the plan refutes it against the rubric; only findings the finding verifier confirms cut the score. Approve only at 90/100 or more. (in part)', 'The score is advice');

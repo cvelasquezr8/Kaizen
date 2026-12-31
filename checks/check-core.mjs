@@ -50,7 +50,7 @@ const section = (name) => {
 // 3. required phrases per section (each phrase encodes one rule; case-sensitive)
 const required = {
   Header: ["~/.claude/CLAUDE.md", "Information only", "KAIZEN_ROOT", "relative to the Kaizen repo root",
-    "Status: v1 (method docs, templates, roadmap and changelog exist)."],
+    "Status: v1 (method docs, templates, roadmap and changelog exist).", "a marked rule binds in full"],
   Lanes: ["Kaizen: Answer", "Kaizen: Change", "Kaizen: Item", "read-only", "Writes no project files", "Memory saves are always allowed",
     "a validator command and an `Expected:` line", "Close with \"Done means\"", "discovery gate", "exact words", "Item-only"],
   "Who decides": ["The owner decides product and business questions", "strongest model at high effort", "latest Opus model", "The orchestrator owns git",

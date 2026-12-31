@@ -366,6 +366,18 @@ test('markers: each kind is counted per line and per file, the Practice line and
   assert.equal(P.notYetPracticed, 3);
 });
 
+test('markers: a saved report without inPart shows n/a for it, and a measured 0 stays 0', async (t) => {
+  const r = await build(world(t));
+  const old = JSON.parse(JSON.stringify(r));
+  for (const f of old.practice.markers.files) delete f.inPart;
+  delete old.practice.markers.total.inPart;
+  const s = sectionOf(renderOf(old));
+  assert.doesNotMatch(s, /undefined/);
+  assert.match(s, /^\| CORE\.md \| 2 \| n\/a \| 2 \| 0 \| 0 \|$/m);
+  assert.match(s, /^\| Total \| 3 \| n\/a \| 3 \| 1 \| 2 \|$/m);
+  assert.match(sectionOf(renderOf(r)), /^\| catalog\/tools\.md \| 0 \| 0 \| 1 \| 0 \| 0 \|$/m);
+});
+
 test('markers: a missing Kaizen root is an error with no files and null totals', async (t) => {
   const w = world(t, writeClean);
   const r = await build(w, { kaizenRoot: path.join(scratch(t), 'no-kaizen') });

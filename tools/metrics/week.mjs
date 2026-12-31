@@ -839,7 +839,7 @@ function practiceSection(p) {
   if (!p) return 'not computed (report made before the Practice section)';
   const { weeklyRun: run, tools, audits: a, estimates: e, markers: m } = p;
   const counts = tools.counts;
-  const markerRows = [...m.files.map((f) => [f.file, f.notYetPracticed, f.inPart, f.guidance, f.logMode, f.knownDefect]), ['Total', m.total.notYetPracticed, m.total.inPart, m.total.guidance, m.total.logMode, m.total.knownDefect]];
+  const markerRows = [...m.files.map((f) => [f.file, f.notYetPracticed, f.inPart ?? 'n/a', f.guidance, f.logMode, f.knownDefect]), ['Total', m.total.notYetPracticed, m.total.inPart ?? 'n/a', m.total.guidance, m.total.logMode, m.total.knownDefect]];
   return [
     run.previous === null ? 'weekly run: no previous report' : `weekly run: previous report ${run.previous} ends ${run.previousTo}; missed weeks ${run.missedWeeks}`,
     '### Task rules',

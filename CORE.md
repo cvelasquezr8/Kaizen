@@ -2,7 +2,7 @@
 Always-on core of the Kaizen working method. Information only: it installs and runs nothing.
 Adopt it by copying this file into `~/.claude/CLAUDE.md`. Everything not here loads on demand through the last table.
 Status: v1 (method docs, templates, roadmap and changelog exist).
-Practice: each mark tells what the records show, and a marked rule binds in full. `(guidance)`: a claim leaves no record, or no case yet. `(in part)`: kept in part, or too few cases to tell. `(not yet practiced)`: kept in under half, or none. No mark: kept in 90% or more. A mark that starts a section's first line covers the section, elsewhere its line. Catalog rows say `Not yet practiced`, `Log mode` (the guard records what it would deny; only the rules set to enforce, and the critical and judge rules in every mode, deny) or `Known defect`.
+Practice: each mark tells what the records show, and a marked rule binds in full. `(guidance)`: a claim leaves no record, or no case yet. `(in part)`: kept in part, or too few cases to tell. `(not yet practiced)`: kept in under half, or none. No mark: kept in 90% or more, or no breach seen. A mark that starts a section's first line covers the section, elsewhere its line. Catalog rows say `Not yet practiced`, `Log mode` (the guard records what it would deny; only the rules set to enforce, and the critical and judge rules in every mode, deny) or `Known defect`.
 Every path in the last table is relative to the Kaizen repo root. Whoever adopts this file clones the repo and writes its local path in place of the placeholder below.
 KAIZEN_ROOT=<local path of your Kaizen clone>
 
