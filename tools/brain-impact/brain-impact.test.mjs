@@ -55,7 +55,7 @@ const withOld = (reason) => {
   return made;
 };
 const file = (project, name, over = {}) => (
-  { project, module: '', file: name, line: 1, role: 'depends', depth: 1, why: `why of ${name}`, confidence: 'high', tests: [], ...over });
+  { project, module: '', file: name, line: 1, role: 'depends', depth: 1, why: `why of ${name}`, confidence: 'high', tests: [{ project, file: `test/${name}` }], ...over });
 
 // A scratch folder with the stand-in brain and its own temp folder, removed after the test.
 function box(t) {
@@ -416,7 +416,7 @@ test('check says which files of the tasks have no test and which the answer does
   const b = box(t);
   const data = answer({
     start: [{ project: 'api', module: '', file: 'test/a.test.js', line: 1, symbol: null }],
-    files: [file('api', 'src/a.js'), file('api', 'src/b.js')],
+    files: [file('api', 'src/a.js', { tests: [] }), file('api', 'src/b.js', { tests: [] })],
     untested: [{ project: 'api', file: 'src/a.js' }, { project: 'api', file: 'src/b.js' }],
     services: [{ project: 'web', module: 'shop', why: 'x', use: {} }, { project: 'api', module: '', why: 'y', use: {} }],
     variables: [
@@ -709,7 +709,7 @@ test('a file is listed as untested only when no task that names it names a test 
   const b = box(t);
   const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((name) => `src/${name}.js`);
   const data = answer({
-    files: names.map((name) => file('api', name)),
+    files: names.map((name) => file('api', name, { tests: [] })),
     untested: names.map((name) => ({ project: 'api', file: name })),
   });
   const out = check(b, data, [
@@ -782,7 +782,7 @@ test('every list shows ten at most and counts the rest', (t) => {
   const b = box(t);
   const many = (make) => Array.from({ length: 12 }, (_, i) => make(`n${String(i).padStart(2, '0')}`, i));
   const data = answer({
-    files: many((name) => file('api', `${name}.js`)),
+    files: many((name) => file('api', `${name}.js`, { tests: [] })),
     untested: many((name) => ({ project: 'api', file: `${name}.js` })),
     services: many((name) => ({ project: name })),
     variables: many((name, line) => ({ name, project: 'api', file: 'a.js', line })),
@@ -803,4 +803,90 @@ test('every list shows ten at most and counts the rest', (t) => {
   assert.deepEqual(out.slice(untested + 1, untested + 12), [...many((name) => `  api/${name}.js`).slice(0, 10), '  and 2 more']);
   assert.ok(out.includes(`Services to check: ${ten}, and 2 more`), r.out);
   assert.ok(out.includes(`Environment variables: ${ten}, and 2 more`), r.out);
+});
+
+test('an answer of another environment than the one asked is a failed ask, and such a saved file is damaged', (t) => {
+  const b = box(t);
+  b.answers(answer());
+  assert.equal(b.run(ask(b)).code, 0);
+  const before = fs.readFileSync(b.at('impact.json'), 'utf8');
+  b.answers(answer({ environment: 'prod' }));
+  assert.equal(b.run(ask(b)).out,
+    failed('the answer has a missing or wrong field: environment', `; the earlier answer of ${JSON.parse(before).asked} is kept`));
+  assert.equal(fs.readFileSync(b.at('impact.json'), 'utf8'), before);
+  // The program writes a name in small letters, whatever was typed.
+  b.answers(answer());
+  assert.match(b.run(['ask', 'Dev', 'src/a.js', '--out', b.at('impact.json')]).out, /^brain: used, Dev: /);
+  const checked = () => b.run(['check', plan(b, ['T1', 'pending', 'none']), '--impact', b.at('impact.json')]).out;
+  assert.match(checked(), /^brain: answer of /);
+  fs.writeFileSync(b.at('impact.json'),
+    JSON.stringify({ asked: ASKED, environment: 'prod', targets: ['a'], answer: answer() }));
+  assert.equal(checked(), lines(`brain: no answer saved at ${b.at('impact.json')}; plan as without a brain`));
+});
+
+const withProjects = (names, over) => answer({
+  freshness: { state: 'current', checked: ASKED, projects: names.map((project) => ({ project, branch: 'main', commit: A, state: 'current' })) },
+  ...over,
+});
+
+test('the name of a project does not make its files tests, a test folder inside it does', (t) => {
+  const b = box(t);
+  const bare = (project, name) => file(project, name, { tests: [] });
+  const data = withProjects(['api', 'tests', 'web'], {
+    files: [bare('tests', 'src/main.js'), bare('api', 'src/a.js'), bare('tests', 'src/b.js'), bare('web', 'src/c.js'),
+      bare('web', 'tests/helper.js')],
+  });
+  const out = check(b, data, [
+    ['T1', 'pending', 'tests/src/main.js'],
+    ['T2', 'pending', 'api/src/a.js, tests/new.js'],
+    ['T3', 'pending', 'tests/src/b.js, tests/test/b.js'],
+    ['T4', 'pending', 'src/c.js, tests/helper.js'],
+  ], '--project', 'web');
+  assert.ok(out.includes('\nThe brain found no test, one run as a command is not seen (2):\n  tests/src/main.js\n  api/src/a.js\n'), out);
+});
+
+test('a state written with emphasis marks counts as dropped', (t) => {
+  const b = box(t);
+  const data = answer({ files: [file('api', 'src/a.js'), file('api', 'src/b.js')] });
+  assert.equal(check(b, data, [['T1', '_dropped_', 'src/a.js'], ['T2', '**_Dropped_** (replaced)', 'src/b.js']]), lines(
+    TOP,
+    'To check, no task names them (2):',
+    '  api/src/a.js:1  why of src/a.js',
+    '  api/src/b.js:1  why of src/b.js',
+    HINTS,
+  ));
+});
+
+test('a file with no test of its own is untested also when the list of untested files lacks it', (t) => {
+  const b = box(t);
+  const data = answer({ files: [file('api', 'src/a.js', { tests: [] })] });
+  assert.equal(check(b, data, [['T1', 'pending', 'src/a.js']]),
+    lines(TOP, 'The brain found no test, one run as a command is not seen (1):', '  api/src/a.js', HINTS));
+  assert.equal(check(b, data, [['T1', 'pending', 'src/a.js, test/a.test.js']]).includes('found no test'), false);
+});
+
+test('a reason is shown up to 200 characters and saved whole', (t) => {
+  const b = box(t);
+  const data = withOld('r'.repeat(500));
+  data.files = [file('api', 'src/a.js', { why: 'w'.repeat(500) })];
+  b.answers(data);
+  const old = `brain: web is old: ${'r'.repeat(200)}`;
+  assert.equal(b.run(ask(b)).out.split('\n')[1], old);
+  const out = b.run(['check', plan(b, ['T1', 'pending', 'none']), '--impact', b.at('impact.json')]).out.split('\n');
+  assert.equal(out[1], old);
+  assert.ok(out.includes(`  api/src/a.js:1  ${'w'.repeat(200)}`), out.join('\n'));
+  const { answer: kept } = read(b.at('impact.json'));
+  assert.equal(kept.files[0].why.length, 500);
+  assert.equal(kept.freshness.projects[1].reason.length, 500);
+});
+
+test('search takes twelve words at most', (t) => {
+  const b = box(t);
+  b.brain({ stdout: 'found\n' });
+  const words = Array.from({ length: 13 }, (_, i) => `w${i}`);
+  const r = b.run(['search', 'dev', ...words]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /^brain: at most 12 words; usage: /);
+  assert.equal(b.started(), false);
+  assert.equal(b.run(['search', 'dev', ...words.slice(1)]).out, 'found\n');
 });

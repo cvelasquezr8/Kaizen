@@ -76,7 +76,7 @@ node tools/brain-impact/brain-impact.mjs search <environment> <word>...
 node tools/brain-impact/brain-impact.mjs status
 ```
 
-The program's own commands, run with the same 60 s wait: `search` finds files by the words of the code, `status` lists each environment and project with its state. What the program prints is shown as it is and nothing is saved. With no configuration, a failure or no answer in time, the one line is that of `ask`.
+The program's own commands, run with the same 60 s wait: `search` finds files by 1 to 12 words of the code, `status` lists each environment and project with its state. What the program prints is shown as it is and nothing is saved. With no configuration, a failure or no answer in time, the one line is that of `ask`.
 
 Exit codes, all commands: 0, also with hints or a failed program; 2 for a wrong use (unknown command or option, a missing or extra argument) or a plan that cannot be read.
 

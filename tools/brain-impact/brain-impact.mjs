@@ -19,6 +19,8 @@ const HINTS = 'These are hints: a call built at run time is not seen. The planne
 const NOT_CONFIGURED = 'brain: not configured (KAIZEN_BRAIN); go on without it';
 const NOT_COMPARED = 'brain: the commit was not compared with a working copy (no --repo)';
 const MOST_TARGETS = 20;
+const MOST_WORDS = 12;
+const MOST_SHOWN = 200;
 const MOST_LISTED = 10;
 const MOST_UNKNOWN = 5;
 const MOST_ERROR = 300;
@@ -115,12 +117,16 @@ const capped = (list, most = MOST_LISTED) => (
   list.length > most ? [...list.slice(0, most), `and ${list.length - most} more`] : list);
 const indented = (list) => capped(list).map((line) => `  ${line}`);
 const nameOf = ({ project, file }) => `${project}/${file}`;
+// Free text of an answer as it is printed: one line, and short. What is saved keeps it whole.
+const shown = (text) => oneLine(text).slice(0, MOST_SHOWN);
+// The map writes the name of an environment in small letters, whatever was typed.
+const sameName = (a, b) => a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
 const short = (commit) => String(commit).slice(0, 8);
 const codeRead = (answer) => capped(answer.freshness.projects
   .map((p) => `${p.project}@${p.branch} ${p.commit ? short(p.commit) : 'no commit'}`)).join(', ');
 function oldLines(answer) {
   const old = answer.freshness.projects.filter((p) => p.state === 'old');
-  const lines = old.slice(0, MOST_LISTED).map((p) => `brain: ${p.project} is old${p.reason ? `: ${oneLine(p.reason)}` : ''}`);
+  const lines = old.slice(0, MOST_LISTED).map((p) => `brain: ${p.project} is old${p.reason ? `: ${shown(p.reason)}` : ''}`);
   return old.length > MOST_LISTED ? [...lines, `brain: and ${old.length - MOST_LISTED} more projects are old`] : lines;
 }
 
@@ -130,7 +136,8 @@ function savedIn(file) {
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
     const { answer } = readAnswer(saved.answer);
     const asked = typeof saved.asked === 'string' && Array.isArray(saved.targets) && saved.targets.every((t) => typeof t === 'string');
-    return answer && asked ? { ...saved, answer } : null;
+    return answer && asked && typeof saved.environment === 'string' && sameName(saved.environment, answer.environment)
+      ? { ...saved, answer } : null;
   } catch {
     return null;
   }
@@ -236,6 +243,7 @@ async function relay(args, env) {
 
 function search(values, args, env) {
   if (args.length < 2) throw new Usage('an environment and at least one word are needed');
+  if (args.length > MOST_WORDS + 1) throw new Usage(`at most ${MOST_WORDS} words`);
   return relay(['search', ...args], env);
 }
 
@@ -304,6 +312,7 @@ async function ask({ out, repo = [] }, [environment, ...targets], env) {
       return 0;
     }
     if (!answer) return failed(why);
+    if (!sameName(answer.environment, environment)) return failed('the answer has a missing or wrong field: environment');
     save(out, { asked, environment, targets, answer });
     console.log(`brain: used, ${environment}: ${codeRead(answer)}; ${answer.files.length} files, `
       + `${answer.services.length} services; saved in ${out}`);
@@ -326,7 +335,7 @@ function namedIn(text) {
   const refused = [];
   const refuse = (why) => { throw new Unread(why); };
   rows.forEach((row, i) => {
-    if (row.dropped) return;
+    if (/^dropped/i.test(plain(row.state).replace(/_/g, ''))) return;
     try {
       tasks.push(filesOf(table.rows[i].cells[at] ?? '', refuse));
     } catch (e) {
@@ -347,14 +356,18 @@ const isTestPath = (entry) => {
 
 // Which of the files of the answer each entry names. An entry is a path written with its project, or a path of a project
 // alone: of `own`, or else of any that has it. When it reads both ways, the one inside the project wins if there is only one
-// project it can be; otherwise neither is counted.
-function cover(entries, held, own) {
+// project it can be; otherwise neither is counted. Also gives each entry as the path inside its project, so that the name
+// of a project is never read as a folder of it.
+function cover(entries, held, own, projectNames) {
   const named = new Map();
+  const within = new Map();
   const ambiguous = [];
   const unknown = [];
   const projectsOf = (files) => [...new Set(files.map((f) => f.project))].sort();
   const oneProject = own !== undefined || projectsOf(held).length === 1;
   for (const entry of entries) {
+    const [first, ...others] = entry.split('/');
+    within.set(entry, projectNames.includes(first) ? others.join('/') : entry);
     const full = entry === '.' ? [] : held.filter((f) => holds(entry, nameOf(f)));
     const inside = held.filter((f) => holds(entry, f.file) && (!own || f.project === own));
     let found = full;
@@ -365,11 +378,12 @@ function cover(entries, held, own) {
         continue;
       }
       found = inside;
+      within.set(entry, entry);
     }
     if (!found.length) unknown.push(entry);
     named.set(entry, found.map(nameOf));
   }
-  return { named, ambiguous, unknown };
+  return { named, within, ambiguous, unknown };
 }
 
 const rankIn = (list, value) => (list.includes(value) ? list.indexOf(value) : list.length);
@@ -387,11 +401,12 @@ function askedOnly(answer) {
 // What the plan and the answer have to say to each other.
 function compare({ tasks, refused }, answer, file, own) {
   const entries = [...new Set(tasks.flat())];
-  const { named, ambiguous, unknown } = cover(entries, [...answer.files, ...answer.untested, ...answer.start], own);
+  const { named, within, ambiguous, unknown } = cover(entries, [...answer.files, ...answer.untested, ...answer.start], own,
+    answer.freshness.projects.map((p) => p.project));
   const filesOfEntries = (some) => some.flatMap((entry) => named.get(entry) ?? []);
   const covered = new Set(filesOfEntries(entries));
   // A task that names a test with a file says how it is checked, also when the map does not see it.
-  const tested = new Set(filesOfEntries(tasks.filter((task) => task.some(isTestPath)).flat()));
+  const tested = new Set(filesOfEntries(tasks.filter((task) => task.some((entry) => isTestPath(within.get(entry)))).flat()));
   const starts = askedOnly(answer);
   const unnamed = [...answer.files, ...starts.values()].filter((f) => !covered.has(nameOf(f))).sort(byWorth);
   const rest = [
@@ -399,7 +414,9 @@ function compare({ tasks, refused }, answer, file, own) {
     answer.left > 0 && `the brain left ${answer.left} out of its list`,
     answer.further > 0 && `${answer.further} more one step further are only counted`,
   ].filter(Boolean).join('; ');
-  const untested = answer.untested.map(nameOf).filter((name) => covered.has(name) && !tested.has(name));
+  // A file with no test of its own counts, also when the list of untested ones lacks it.
+  const bare = [...answer.untested, ...answer.files.filter((f) => !f.tests.length)].map(nameOf);
+  const untested = [...new Set(bare)].filter((name) => covered.has(name) && !tested.has(name));
   const tests = [...answer.files, ...answer.start].flatMap((f) => f.tests ?? []);
   const notKnown = unknown.filter((entry) => !tests.some((t) => holds(entry, nameOf(t))
     || (holds(entry, t.file) && (!own || t.project === own))));
@@ -409,7 +426,7 @@ function compare({ tasks, refused }, answer, file, own) {
     ...capped(refused),
     ...capped(ambiguous),
     ...(unnamed.length ? [`To check, no task names them (${unnamed.length}):`] : []),
-    ...unnamed.slice(0, MOST_LISTED).map((f) => `  ${nameOf(f)}:${f.line}  ${oneLine(f.why)}`),
+    ...unnamed.slice(0, MOST_LISTED).map((f) => `  ${nameOf(f)}:${f.line}  ${shown(f.why)}`),
     ...(rest ? [rest] : []),
     ...(untested.length
       ? [`The brain found no test, one run as a command is not seen (${untested.length}):`, ...indented(untested)] : []),

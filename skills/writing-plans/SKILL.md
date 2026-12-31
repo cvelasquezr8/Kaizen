@@ -68,6 +68,8 @@ Fix what you find inline and move on.
 
 ## Handoff
 
+Before the plan judge (a hint taken later changes the plan's digest), when `KAIZEN_BRAIN` is set and the item folder has `impact.json`, run `node "$KAIZEN_ROOT/tools/brain-impact/brain-impact.mjs" check <plan> --impact <item folder>/impact.json --repo [<project>=]<folder>` once, show its `brain:` line with the task table, and take each hint or say why not. It never blocks.
+
 Run `plan-lint --gate` before every judge round and, for every plan, judged or not, before it goes to the owner for approval: `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --gate <plan> --repo <repo>`, and fix every finding (rules that only suit production plans apply only with `Production code: yes`). For a production plan the orchestrator puts the logs question in the plan judge brief: "From these logs alone, could an engineer who was not here explain this failure?"
 
 Optional before the judge (probe: no score gain): run each validator once against its mutant with `--prove`, cite the file as `Fail proof:` in its row, and run `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --gate --proofs <plan> --repo <repo>`. Save the judge report (codex-audit `-o`). After each judge round, once the finding verifier has ruled on every finding with `cuts:`, take the total from `node "$KAIZEN_ROOT/tools/plan-lint/plan-lint.mjs" --score <report> --verdicts <verifier report>`, never from the report.
@@ -85,7 +87,5 @@ The approval runs `approve-work add` (`metrics estimate --record ... --quote`), 
 - `--mode`, when tasks can run together.
 
 A plan with no item folder is asked for the gate and the mode only.
-
-Before approval, when `KAIZEN_BRAIN` is set and the item folder has `impact.json`, run `node "$KAIZEN_ROOT/tools/brain-impact/brain-impact.mjs" check <plan> --impact <item folder>/impact.json --repo [<project>=]<folder>` once, show its `brain:` line with the task table, and take each hint or say why not. It never blocks.
 
 Optional before approval, when the feature has UI and the desktop `design` plugin is installed: run `design:design-system`, then `design:design-handoff`; skip silently otherwise. If they change scope, update the affected Specs and tasks and rerun the plan judge; after approval, also reopen the affected tasks (`method/planning.md`, Changing a plan).
