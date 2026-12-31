@@ -12,7 +12,7 @@
 // See README.md in this folder and hooks/lib/README.md for the modes and the hatch.
 import fs from 'node:fs';
 import path from 'node:path';
-import { runGuard, guardHome } from '../lib/guard-core.mjs';
+import { runGuard, guardHome, ownerQuote } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
 import { enablePathCache, normalizePath, isInside, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
@@ -49,7 +49,6 @@ const generatedByAi = (text) => text.split(/\r?\n/).some((line) => [...line.matc
   .some((m) => /^\s*$/.test(line.slice(0, m.index)) || !buildTool((m[1] ?? '').toLowerCase().replace(/[.,;:!?]+$/, ''), m[0]) || /[\p{L}\p{N}]/u.test(sentenceTail(m, line).replace(VERSION, ''))));
 // The only findings that carry the repository as their subject, so an allowlist entry can name a repository for these and no other rule.
 const SUBJECT_RULES = new Set(['protected-branch', 'unapproved-work', 'internal-id', 'diff-internal-id']);
-const ownerQuote = (reason) => /["“][^"”]{3,}["”]/.test(reason);
 // Their hatch reason must quote the owner. Those words are a decision, so the retry cap and the session ceiling do not stop them.
 const OWNER_CAP_RULES = new Set(['ai-attribution', 'workflow-phrase', 'secret-token', 'diff-secret-token']);
 const OWNER_RULES = new Set(['unapproved-work', ...OWNER_CAP_RULES]);
