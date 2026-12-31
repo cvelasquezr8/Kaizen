@@ -20,7 +20,7 @@ const DAY_MS = 86400000;
 const DEFAULT_WEEKLY = { utcOffset: '-05:00', weekStartDay: 1, weekStartHour: 15, cwdItems: {}, accounts: {} };
 const FIELDS = Object.keys(tokensOf({}));
 
-export const WEEK_ARGS = 'node metrics.mjs week --out <dir> [--from <iso>] [--to <iso>] [--split <iso>] [--root <items-root>] [--claude-home <dir>]... [--codex-home <dir>]... [--config <file>] [--notes <file>]';
+export const WEEK_ARGS = 'node metrics.mjs week --out <dir> [--from <iso>] [--to <iso>] [--split <iso>] [--root <items-root>] [--claude-home <dir>]... [--codex-home <dir>]... [--config <file>] [--notes <file>] [--again]';
 const WEEK_USAGE = `usage: ${WEEK_ARGS}`;
 
 const noBom = (s) => s.replace(/^\uFEFF/, '');
@@ -61,6 +61,9 @@ export function weekWindow(now, config) {
   const to = boundary - off;
   return { from: new Date(to - 7 * DAY_MS).toISOString(), to: new Date(to).toISOString() };
 }
+
+// The date in the name of a report: the end of its window on the configured wall clock.
+export const reportDate = (to, config) => new Date(new Date(to).getTime() + offsetMs(weeklyOf(config).utcOffset)).toISOString().slice(0, 10);
 
 const CODEX_FIELDS = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens', 'total_tokens'];
 // The report names the last counter `total`, like the Claude token groups.
@@ -991,8 +994,7 @@ export async function main(argv, { now = new Date(), wrote } = {}) {
     const j = await buildWeek({ from, to, split, root, claudeHome: a.claudeHomes, codexHomes: a.codexHomes, configPath: a.configPath, out: a.out, now });
     j.notes = notes;
     j.sources.command = ['node tools/metrics/metrics.mjs week', ...argv.map((x) => (/[\s"]/.test(x) ? JSON.stringify(x) : x))].join(' ');
-    // The file date is the end of the window on the configured wall clock.
-    const date = new Date(to + offsetMs(weeklyOf(config).utcOffset)).toISOString().slice(0, 10);
+    const date = reportDate(to, config);
     const files = ['md', 'json'].map((ext) => path.join(a.out, `WEEKLY-REPORT-${date}.${ext}`));
     fs.writeFileSync(files[0], renderWeek(j));
     fs.writeFileSync(files[1], `${JSON.stringify(j, null, 2)}\n`);
