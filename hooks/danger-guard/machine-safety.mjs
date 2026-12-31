@@ -3,41 +3,95 @@
 // they starve every other process until it times out. These rules record a shell call that holds either in its own text.
 // They only record (recordsFirst): nothing is stopped until someone has read the records and switched a rule on.
 //
-// A call is judged by what it runs, not by what it mentions: the commands the parser reads, plus the heredoc bodies that the
-// same call runs (a script it writes and starts, or text fed to node). So a search for a word, or a note written to a file,
-// records nothing.
-// shortcut: a script saved by an earlier call is not in the text, and neither is one written by another tool or by a
-// PowerShell here-string; read those when such a case shows up.
+// A call is judged by what it runs, not by what it mentions: the commands the parser reads, each taken down to the program it
+// really starts, plus the text the same call runs (a script it writes and starts, or text fed to a shell or to node). So a
+// search for a word, or a note written to a file, records nothing.
+// shortcut: these are not read; read one when such a case shows up:
+// - a script saved by an earlier call or by another tool, copied or renamed before it runs, written with a .NET call or into a
+//   path that only a variable holds, or written from a quoted PowerShell string that is no here-string
+// - text that passes through a filter or a command substitution, PowerShell text held in a variable, and a `pwsh -File` script
+// - loop code held in a variable, a loop written as `for (;;)`, and mkfifo run by a node script
+// - a wrapper other than the ones listed below, such as `env` or `nohup` behind one of them
+// - whose process id setPriority gets: any but the parent's own clears the loop rule
 import { parse } from '../lib/shell-parse.mjs';
 
 const MAX_TEXT = 200000;
 const MAX_NESTED = 3; // scripts inside scripts
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'source', '.']);
 const NODES = new Set(['node', 'nodejs', 'bun']);
-const WRAPPERS = new Set(['sudo', 'doas', 'timeout', 'nice', 'ionice', 'setsid', 'stdbuf', 'taskset', 'busybox']); // run the command named after their options
+const PRINTERS = new Set(['echo', 'printf', 'write-output']); // send their words on
+const WRITERS = new Set(['tee', 'tee-object', 'set-content', 'add-content', 'out-file', 'sc', 'ac']); // write to the files they name
+
+// An option whose value is the next word: a long name, or a group of letters whose first letter with a value ends it
+// (`-nu root`; in `-uroot` the value is the rest of the word).
+const valueNext = (letters, names) => new RegExp(`^-(?:[^-${letters}]*[${letters}]|-(?:${names}))$`);
+// Commands that run the command named after their options: which options take the next word, and how many words of their own
+// stand before that command.
+const WRAPPERS = new Map(Object.entries({
+  sudo: { takes: valueNext('CDRTUghprtu', 'chdir|chroot|close-from|command-timeout|group|host|other-user|prompt|role|type|user') },
+  doas: { takes: valueNext('Cau', '') },
+  timeout: { takes: valueNext('ks', 'kill-after|signal'), own: 1 }, // the duration
+  nice: { takes: valueNext('n', 'adjustment') },
+  ionice: { takes: valueNext('Pcnpu', 'class|classdata|pgid|pid|uid') },
+  setsid: {},
+  stdbuf: { takes: valueNext('eio', 'error|input|output') },
+  taskset: { own: 1 }, // the mask or the list of processors
+  busybox: {},
+  xargs: { takes: valueNext('EILPadns', 'arg-file|delimiter|max-args|max-chars|max-procs') },
+}));
+const WSL = { takes: valueNext('du', 'cd|distribution|shell-type|user'), last: /^(?:--|-e|--exec)$/ }; // options before its command
+const MODE = valueNext('m', 'mode'); // of mkfifo and mknod
+
 const SPAWNS = new Set(['spawn', 'spawnSync', 'fork', 'exec', 'execSync', 'execFile', 'execFileSync']);
-// Comments, strings and parentheses of a JavaScript text. Each branch is unrolled or lazy to one fixed end, so it cannot backtrack badly.
-const JS_TOKEN = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'[^'\\\n]*(?:\\[\s\S][^'\\\n]*)*'?|"[^"\\\n]*(?:\\[\s\S][^"\\\n]*)*"?|`[^`\\]*(?:\\[\s\S][^`\\]*)*`?|[()]/g;
-const ENDLESS = /\b(?:Date|performance)\.now\(\)|\bnew Date\b|^\s*(?:true|1|!0)\s*$/; // a condition on the clock, or always true
-// setPriority with a process id that is not the parent's own. One argument, 0 or process.pid lowers the parent, which does not
-// help: a lowered parent takes seconds to start each child.
-const LOWERS_CHILD = /\bsetPriority\s*\(\s*(?!process\.pid\b)[A-Za-z_$][\w$]*(?:\??\.[\w$]+|\[[\w$]*\])*\s*,/;
+// Comments, strings, brackets and commas of a JavaScript text. Each branch is unrolled or lazy to one fixed end, so it cannot
+// backtrack badly.
+const JS_TOKEN = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'[^'\\\n]*(?:\\[\s\S][^'\\\n]*)*'?|"[^"\\\n]*(?:\\[\s\S][^"\\\n]*)*"?|`[^`\\]*(?:\\[\s\S][^`\\]*)*`?|[()[\]{},]/g;
+const FILLER = '\ufffd'; // stands for what a text holds beside its strings
+// a condition on a clock, or always true
+const ENDLESS = /\b(?:Date|performance)\s*\.\s*now\s*\(\s*\)|\bprocess\.hrtime\b|\bnew Date\b|^\s*(?:true|1|!0)\s*$/;
+// setPriority on a process id that is not the parent's own, or on the start of a child. One argument, 0 or process.pid lowers
+// the parent, which does not help: a lowered parent takes seconds to start each child.
+const LOWERS_CHILD = /\bsetPriority\s*\(\s*(?!process\.pid\b)(?:(?:[\w$]+\.)?(?:spawn|fork|exec|execFile)\s*\(|[A-Za-z_$][\w$]*(?:\??\.[\w$]+|\[[^\]\n]{0,80}\]|\([^()\n]{0,80}\))*\s*,)/;
+// A PowerShell here-string (an open one runs to the end, so a long run of them stays cheap) and the `$name =` before a command.
+const PS_HERE = /@(['"])[ \t]*\r?\n([\s\S]*?)(?:\r?\n\1@|$)/g;
+const PS_ASSIGN = /(^|[;\n{(|&])([ \t]*)\$[\w:]+[ \t]*=[ \t]*(?=[\w.\\/&])/g;
+const NOTHING = { texts: [], files: [] }; // an empty pipe or standard input
 
 const program = (word) => word.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
 
-// A wsl form the parser cannot read (`wsl -- ...`, `wsl bash -lc ...`, `-u root`) goes through a Linux shell: what follows the
-// options of wsl is the command. It is marked `linux`, because the parser read neither its -c text nor its heredocs.
-function linux(command) {
-  if (command.name !== 'wsl' || !command.unreadable) return command;
-  const { argv } = command;
-  let i = 1;
+// PowerShell as the parser can read it: the command without its assignment, and a here-string as one quoted word that ends
+// with a line break, which marks it as a text.
+const plain = (text) => text.replace(PS_ASSIGN, '$1$2').replace(PS_HERE, (_, quote, body) => `'${body.replaceAll("'", "''")}\n'`);
+
+// The index of the first word, after the one at `from`, that is no option of it and no value of one.
+function afterOptions(argv, from, { takes, last = /^--$/ }) {
+  let i = from + 1;
   while (i < argv.length && (argv[i].startsWith('-') || argv[i] === '~')) {
-    const option = argv[i++];
-    if (option === '--' || option === '-e' || option === '--exec') break;
-    if (/^(?:-d|-u|--distribution|--user|--cd|--shell-type)$/.test(option)) i++;
+    const word = argv[i++];
+    if (last.test(word)) break;
+    if (takes?.test(word)) i++;
   }
-  const words = argv.slice(i);
-  return words.length ? { ...command, argv: words, name: program(words[0]), linux: true } : command;
+  return i;
+}
+
+// The program a command really starts: every wrapper is taken off with its options, their values and its own words, and so is
+// a wsl that goes through a Linux shell (`wsl -- ...`, `wsl bash -lc ...`, `-u root`, or one behind a wrapper).
+function startedBy(command) {
+  const { argv } = command;
+  let { name } = command;
+  let at = 0;
+  let fed = false; // xargs takes the paths from the pipe
+  while (WRAPPERS.has(name) || (name === 'wsl' && (command.unreadable || at > 0))) {
+    const wrapper = WRAPPERS.get(name) ?? WSL;
+    const next = afterOptions(argv, at, wrapper) + (wrapper.own ?? 0);
+    if (next >= argv.length) break;
+    // the whole Linux line in one word
+    if (name === 'wsl' && next === argv.length - 1 && /\s/.test(argv[next])) return { ...command, argv: ['sh', '-c', argv[next]], name: 'sh' };
+    fed ||= name === 'xargs';
+    at = next;
+    name = program(argv[at]);
+  }
+  return at ? { ...command, argv: argv.slice(at), name, fed } : command;
 }
 
 // What a command starts: { lang, file } a script file, { lang, stdin } a script read from standard input, { lang, code } code
@@ -54,78 +108,117 @@ function starts({ name, argv }) {
       if (/^(?:-e|-p|-pe|--eval|--print)$/.test(word)) return { lang, code: argv[i + 1] ?? '' };
       if (word === '-c' || word === '--check') return null; // checks the syntax only
       if (/^(?:-r|--require|--import|--loader)$/.test(word)) i++;
-    } else if (/^-[a-z]*[cn]/.test(word)) return null; // -c gives the script as a word, -n checks the syntax only
-    else if (word === '-o') i++;
+    } else if (/^-[a-z]*n/.test(word)) return null; // checks the syntax only
+    else if (/^-[a-z]*c/.test(word)) return { lang, code: argv[i + 1] ?? '' };
+    else if (/^-[a-z]*o$/.test(word)) i++; // -o, or a group that ends in it such as -euo, takes the next word
     else if (word === '-s') break;
   }
   return { lang, stdin: true };
 }
 
-// The files a command writes its heredoc to.
-const writes = ({ name, argv, redirects }) => {
-  if (name === 'tee') return argv.slice(1).filter((word) => !word.startsWith('-'));
-  return name === 'cat' ? redirects.filter((r) => r.op.includes('>')).map((r) => r.target) : [];
-};
-
-function runBodies(bodies, lang, level, found) {
-  if (lang === 'js') found.js.push(...bodies);
-  else for (const body of bodies) collect(body, 'sh', level + 1, found);
+// What a command sends to its output, as far as the call spells it out: literal texts, and files whose content passes on.
+function sends({ name, argv }, stdin) {
+  if (name === 'tee') return stdin;
+  const words = argv.slice(1).filter((word) => !word.startsWith('-'));
+  if (name === 'cat') return words.length ? { texts: [], files: words } : stdin;
+  if (PRINTERS.has(name)) return { texts: [words.join(name === 'printf' ? '\n' : ' ').replaceAll('\\n', '\n')], files: [] };
+  // a PowerShell here-string is a value that a command of its own sends on, or that a cmdlet writes
+  const texts = argv.filter((word) => word.endsWith('\n'));
+  if (WRITERS.has(name)) return { texts: stdin.texts.concat(texts), files: [] };
+  return argv.length === 1 ? { texts, files: [] } : NOTHING;
 }
 
-// Adds to `found` every command that the text runs, and every piece of JavaScript it hands to node.
-function collect(text, shell, level, found) {
-  if (level > MAX_NESTED) return;
-  const read = parse(text, shell).commands;
-  // behind `wsl --exec` the redirects of the line stay with the wsl command, listed right before the program it starts
-  const commands = read.map((c, k) => (c.wsl && read[k - 1]?.name === 'wsl' ? { ...c, redirects: read[k - 1].redirects } : linux(c)));
-  const started = commands.map(starts);
-  const runs = new Map(); // base name of a script file that the text starts -> the language it is read as
-  for (const [k, command] of commands.entries()) {
-    const file = started[k]?.file ?? (started[k]?.stdin ? command.redirects.find((r) => r.op === '<')?.target : undefined);
-    if (file !== undefined) runs.set(program(file), started[k].lang);
+// The files a command writes: where its output goes, and the ones named to tee or to a PowerShell writer.
+const targets = ({ name, argv, redirects }) => [
+  ...redirects.filter((r) => r.op.includes('>')).map((r) => r.target),
+  ...(WRITERS.has(name) ? argv.slice(1).filter((word) => !word.startsWith('-') && !word.endsWith('\n')) : []),
+];
+
+function runTexts(texts, lang, level, found, input) {
+  for (const text of texts) {
+    if (lang === 'js') found.js.push(text);
+    else collect(text, 'sh', level + 1, found, input);
   }
+}
+
+// Adds to `found` every command that the text runs, the JavaScript it hands to node, the files it writes and those it runs.
+// `input` is what the standard input of the whole text holds.
+function collect(text, shell, level, found, input = NOTHING) {
+  if (level > MAX_NESTED) return;
+  const read = parse(shell === 'powershell' ? plain(text) : text, shell).commands;
+  // behind `wsl --exec` the redirects of the line stay with the wsl command, listed right before the program it starts
+  const commands = read.map((c, k) => startedBy(c.wsl && read[k - 1]?.name === 'wsl' ? { ...c, redirects: read[k - 1].redirects } : c));
+  let piped = NOTHING; // what the command before a `|` sends on
   for (const [k, command] of commands.entries()) {
     found.commands.push(command);
-    const start = started[k];
-    if (start?.code !== undefined) found.js.push(start.code);
-    // the parser walks the heredoc of a shell it can read; that of node, or of a shell behind wsl, is read here
-    if (start?.stdin && (start.lang === 'js' || command.linux)) {
-      runBodies([...command.heredocs, ...command.redirects.filter((r) => r.op === '<<<').map((r) => r.target)], start.lang, level, found);
+    if (command.name === 'wsl' && commands[k + 1]?.wsl) continue; // the pipe goes to the program it starts
+    const given = (op) => command.redirects.filter((r) => r.op === op).map((r) => r.target);
+    const own = { texts: [...command.heredocs, ...given('<<<'), ...piped.texts], files: [...given('<'), ...piped.files] };
+    const stdin = own.texts.length || own.files.length ? own : input;
+    const sent = sends(command, stdin);
+    piped = command.op === '|' ? sent : NOTHING;
+    if (sent.texts.length) for (const file of targets(command)) found.written.push({ file, texts: sent.texts, level });
+    const start = starts(command);
+    if (start?.file !== undefined) found.runs.push(start);
+    if (start?.code !== undefined) runTexts([start.code], start.lang, level, found, stdin);
+    if (start?.stdin) {
+      runTexts(stdin.texts, start.lang, level, found);
+      for (const file of stdin.files) found.runs.push({ file, lang: start.lang });
     }
-    if (command.linux) {
-      const script = SHELLS.has(command.name) ? command.argv.findIndex((word) => /^-[a-z]*c$/.test(word)) : -1;
-      if (script > 0) collect(command.argv[script + 1] ?? '', 'sh', level + 1, found);
-      else if (command.argv.length === 1 && /\s/.test(command.argv[0])) collect(command.argv[0], 'sh', level + 1, found); // the whole line in one word
-    }
-    if (!command.heredocs.length) continue;
-    if (command.name === 'cat' && command.op === '|') {
-      // behind `wsl --exec` the next command is wsl, and the one after it the program that reads the pipe
-      const reader = started[commands[k + 1]?.name === 'wsl' ? k + 2 : k + 1];
-      if (reader?.stdin) runBodies(command.heredocs, reader.lang, level, found);
-    }
-    const lang = writes(command).map((file) => runs.get(program(file))).find(Boolean);
-    if (lang) runBodies(command.heredocs, lang, level, found);
   }
 }
 
-const run = (text, shell) => {
-  const found = { commands: [], js: [] };
+// The ways to name a file, from its folders and name down to the name alone, as far back as no variable or `..` leaves them
+// unknown. A Windows drive and its /mnt form read the same.
+function tails(path) {
+  const parts = path.replace(/\\/g, '/').replace(/^(?:\/mnt)?\/([a-z])\//i, '$1:/').toLowerCase().split('/').filter((part) => part && part !== '.');
+  const unknown = parts.slice(0, -1).findLastIndex((part) => part === '..' || part === '~' || /[$%]/.test(part));
+  const known = parts.slice(unknown + 1).slice(-8);
+  return known.map((_, i) => known.slice(i).join('/'));
+}
+
+// A script that the call writes counts when the call also runs it, wherever in the call each of the two stands. Two paths
+// are one file when the whole of one ends the other: `docs/a.sh` is not `bin/a.sh`.
+function run(text, shell) {
+  const found = { commands: [], js: [], written: [], runs: [] };
   collect(text, shell, 0, found);
-  return found;
-};
-
-function makesPipe({ name, argv }) {
-  let words = argv;
-  if (WRAPPERS.has(name)) {
-    const i = argv.findIndex((word, at) => at > 0 && /^mk(?:fifo|nod)$/.test(program(word)));
-    // only options, their values and durations may stand before it, so `sudo grep mkfifo` is still a search
-    if (i < 0 || !argv.slice(1, i).every((word, at) => word.startsWith('-') || /^\d+(?:\.\d+)?[smhd]?$/.test(word) || /^-[a-z]$/.test(argv[at]))) return false;
-    words = argv.slice(i);
+  // a script that is read can write and run more files, so the list is walked until nothing new is read
+  for (let more = true; more;) {
+    more = false;
+    const whole = new Map();
+    const part = new Map();
+    for (const { file, lang } of found.runs) {
+      const names = tails(file);
+      whole.set(names[0], lang);
+      for (const name of names) part.set(name, lang);
+    }
+    for (const write of found.written.filter((w) => !w.read)) {
+      const names = tails(write.file);
+      const lang = part.get(names[0]) ?? names.map((name) => whole.get(name)).find(Boolean);
+      if (!lang) continue;
+      write.read = more = true;
+      runTexts(write.texts, lang, write.level, found);
+    }
   }
-  const operands = words.slice(1).filter((word) => !word.startsWith('-'));
-  const made = program(words[0]);
-  return made === 'mkfifo' ? operands.length > 0 : made === 'mknod' && operands.indexOf('p') > 0;
+  return found;
 }
+
+function makesPipe({ name, argv, fed }) {
+  if (name !== 'mkfifo' && name !== 'mknod') return false;
+  let paths = [];
+  for (let i = 1; i < argv.length; i++) {
+    if (argv[i] === '--') {
+      paths = paths.concat(argv.slice(i + 1));
+      break;
+    }
+    if (MODE.test(argv[i])) i++;
+    else if (!argv[i].startsWith('-')) paths.push(argv[i]);
+  }
+  // mknod takes the type after the path: p is a pipe, c and b are devices
+  return name === 'mkfifo' ? fed || paths.length > 0 : paths[1] === 'p';
+}
+
+const withoutComments = (code) => code.replace(JS_TOKEN, (token) => (token.startsWith('/') ? ' ' : token));
 
 // The index of the `)` that closes a `while (` whose condition starts at `from`; -1 when it is not near.
 function closing(code, from) {
@@ -136,47 +229,87 @@ function closing(code, from) {
   return -1;
 }
 
-// Does the code hold a `while` on the clock or on true with nothing in its body?
-function emptyLoop(code) {
+// The index of every `}` that closes a `do {` with something in it: a `while` right after one ends that loop.
+function doEnds(code) {
+  const open = [];
+  const ends = new Set();
+  for (const { 0: token, index } of code.matchAll(JS_TOKEN)) {
+    if (token === '{') open.push(index);
+    else if (token === '}' && open.length) {
+      const from = open.pop();
+      if (/\bdo\s*$/.test(code.slice(Math.max(0, from - 40), from)) && !/^\s*$/.test(code.slice(from + 1, index))) ends.add(index);
+    }
+  }
+  return ends;
+}
+
+// Does the code hold a `while` on a clock or on true with nothing in its body?
+function emptyLoop(text) {
+  // a comment is no part of a body, and a loop named in one is no loop; the line breaks that end comments may come escaped
+  const code = withoutComments(text.replace(/\\n/g, '\n'));
+  let ends;
   for (const match of code.matchAll(/\bwhile\s*\(/g)) {
     const from = match.index + match[0].length;
     const close = closing(code, from);
     if (close < 0 || !ENDLESS.test(code.slice(from, close)) || !/^\s*(?:;|\{\s*\})/.test(code.slice(close + 1, close + 40))) continue;
+    const start = Math.max(0, match.index - 40);
+    ends ??= doEnds(code);
     // `do { work } while (...);` ends the same way, and its loop does work
-    const before = code.slice(Math.max(0, match.index - 40), match.index).trimEnd();
-    if (!before.endsWith('}') || /\bdo\s*\{\s*\}$/.test(before)) return true;
+    if (!ends.has(start + code.slice(start, match.index).trimEnd().length - 1)) return true;
   }
   return false;
 }
 
-// Does the text hand such a loop to a child process with -e or --eval, among the arguments of a call that starts one? Code in
-// the same process, or in a worker thread, is not handed over this way.
+// Is this argument of a call that starts a process the code of -e: the one after the flag, or a command line that holds both?
+function carriesLoop({ value, previous, started, node }) {
+  // process.execPath or a variable may be node; a string that names another program is not, unless node is among its arguments
+  const runsNode = node || started === undefined || started.includes('$') || started.includes(FILLER) || NODES.has(program(started));
+  if (/^(?:-e|--eval)$/.test(previous) && runsNode && emptyLoop(value)) return true;
+  const flag = /(?:^|\s)(?:-e|--eval)(?:=|\s+)["'\\]*/.exec(value);
+  if (!flag || !emptyLoop(value.slice(flag.index + flag[0].length))) return false;
+  const head = value.slice(0, flag.index).trim();
+  return head ? /(?:^|[\s"'\\/])(?:node|nodejs|bun)(?:\.exe)?(?=["'\\]*(?:\s|$))|[$\ufffd]/.test(head) : runsNode;
+}
+
+// Does the text hand such a loop to a child process? In the arguments of a call that starts one, the strings of one argument
+// are read as one, with a filler for whatever but a `+` stands between them; a comma ends the argument. Code in the same
+// process, or in a worker thread, is not handed over this way.
 function handsLoop(js) {
-  const open = []; // for each `(` the scan is inside: does it open the arguments of a call that starts a process
-  let inside = 0;
-  let flagEnd = -1; // where a literal that is just -e or --eval ends
+  const open = [{ value: '' }]; // one frame for each bracket the scan is inside
+  let from = 0;
   for (const { 0: token, index } of js.matchAll(JS_TOKEN)) {
-    if (token === '(') {
-      const call = SPAWNS.has(/[A-Za-z_$][\w$]*(?=\s*$)/.exec(js.slice(Math.max(0, index - 40), index))?.[0]);
-      open.push(call);
-      if (call) inside++;
-    } else if (token === ')') {
-      if (open.pop()) inside--;
-    } else if (inside && !token.startsWith('/')) {
-      const value = token.slice(1, token.length > 1 && token.endsWith(token[0]) ? -1 : undefined);
-      if (flagEnd >= 0 && /^\s*,\s*$/.test(js.slice(flagEnd, index)) && emptyLoop(value)) return true;
-      // or the flag and the code in one string, as a command line
-      const line = /(?:^|\s)(?:-e|--eval)(?=[\s=])/.exec(value);
-      if (line && emptyLoop(value.slice(line.index))) return true;
-      flagEnd = value === '-e' || value === '--eval' ? index + token.length : -1;
-    }
+    const frame = open.at(-1);
+    if (!/^[\s+]*$/.test(js.slice(from, index))) frame.value += FILLER;
+    from = index + token.length;
+    if (token.startsWith('/')) continue;
+    if (token === '(' || token === '[' || token === '{') {
+      const word = token === '(' ? /[A-Za-z_$][\w$]*(?=\s*$)/.exec(js.slice(Math.max(0, index - 40), index))?.[0] : undefined;
+      const call = SPAWNS.has(word) ? word : undefined;
+      open.push({ call, inside: Boolean(call) || frame.inside, started: frame.started, value: '' });
+    } else if (token === ',' || token === ')' || token === ']' || token === '}') {
+      if (frame.inside && carriesLoop(frame)) return true;
+      // the first argument names the program, except for fork, which takes a module and runs it with node
+      if (frame.call && frame.previous === undefined && frame.call !== 'fork') frame.started = frame.value;
+      frame.node ||= NODES.has(program(frame.value));
+      frame.previous = frame.value;
+      frame.value = '';
+      if (token !== ',' && open.length > 1) {
+        open.pop();
+        open.at(-1).value += FILLER;
+      }
+    } else frame.value += token.slice(1, token.length > 1 && token.endsWith(token[0]) ? -1 : undefined);
   }
-  return false;
+  return open.some((frame) => frame.inside && carriesLoop(frame)); // a text that ends before its brackets close
 }
 
 // Each test of the text comes first as a cheap look for its words, so an ordinary call is never parsed.
 const namedPipeInUbuntu = (text, shell) => /mk(?:fifo|nod)/.test(text) && /\bwsl\b/i.test(text) && run(text, shell).commands.some(makesPipe);
-const loopsForChildren = (text, shell) => /while/.test(text) && /-e\b|--eval/.test(text) && !LOWERS_CHILD.test(text) && run(text, shell).js.some(handsLoop);
+function loopsForChildren(text, shell) {
+  if (!/while/.test(text) || !/-e\b|--eval/.test(text)) return false;
+  const { js, written } = run(text, shell);
+  // the lowering is looked for in the scripts the call runs or writes, without their comments
+  return js.some(handsLoop) && !js.concat(written.flatMap((w) => w.texts)).some((script) => LOWERS_CHILD.test(withoutComments(script)));
+}
 
 // reason and recover are fixed text: a log or an answer never carries a part of the command.
 const rule = (name, found, reason, recover) => ({
@@ -197,7 +330,8 @@ export const machineRules = [
   rule('wsl-pipe', namedPipeInUbuntu,
     'This call makes a named pipe inside Ubuntu. A read of it through the Windows share never returns and can hang the share.',
     'test the case without a real named pipe, or ask the orchestrator.'),
+  // the log keeps only the reason, so the measured way stands in it
   rule('busy-children', loopsForChildren,
-    'This call hands an empty busy loop to child processes. Enough of them starve the processor, and other processes time out.',
-    'start the children from a parent at normal priority, lower each child right after its start with os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW), and have each one end within 60 s.'),
+    'This call hands an empty busy loop to child processes. Enough of them starve the processor, and other processes time out. Start them from a parent at normal priority, lower each child right after its start with os.setPriority(child.pid, os.constants.priority.PRIORITY_LOW), and have each one end within 60 s.',
+    'start the children the way the reason gives, or ask the orchestrator.'),
 ];
