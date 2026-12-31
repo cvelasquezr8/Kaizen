@@ -1448,8 +1448,8 @@ for (const [name, command] of [
 test('[reset-hard] the main thread is denied in the shipped config and its allow line still works', async () => {
   const denied = await shipped('git reset --hard');
   assert.equal(problem(denied, 'deny', 'reset-hard'), '');
-  assert.match(denied.decision.permissionDecisionReason, /# kaizen-allow reset-hard: <reason>/);
-  const allowed = await shipped('# kaizen-allow reset-hard: throwaway work\ngit reset --hard');
+  assert.match(denied.decision.permissionDecisionReason, /# kaizen-allow reset-hard: "<owner words>"/);
+  const allowed = await shipped('# kaizen-allow reset-hard: the owner said "throwaway work"\ngit reset --hard');
   assert.deepEqual([allowed.status, allowed.stdout, allowed.log.map((l) => [l.rule, l.verdict])], [0, '', [['reset-hard', 'allow']]]);
 });
 test('[reset-hard] a subagent force push stays only a subagent-git would-deny in this guard', async () => {
@@ -1981,4 +1981,75 @@ test('a delete of several files of one folder asks git about its filters once', 
   const started = fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === 'start').map((e) => e.argv);
   assert.equal(started.filter((argv) => argv.includes('status')).length, 2, 'one status for each file');
   assert.equal(started.filter((argv) => argv.includes('config')).length, 1);
+});
+
+// ---- a rule that keeps work from being lost asks for the owner's words, and those words pass the limits of refusals ----
+const OWNER_CASES = [
+  ['git-clean', 'git clean -fd'],
+  ['reset-hard', 'git reset --hard'],
+  ['no-verify', 'git commit --no-verify -m x'],
+  ['protected-branch-delete', 'git branch -D main'],
+];
+const allowLine = (rule, reason, command) => `# kaizen-allow ${rule}: ${reason}\n${command}`;
+const rowsOf = (r, rule) => r.log.filter((l) => l.rule === rule).map((l) => l.verdict);
+const taken = (r, rule, label) => assert.deepEqual([r.status, r.stdout, rowsOf(r, rule)], [0, '', ['allow']], label);
+
+for (const [rule, command] of OWNER_CASES) {
+  test(`owner words: ${rule} takes an allow line only with three or more characters in quotes`, async () => {
+    for (const tool of ['Bash', 'PowerShell']) {
+      for (const reason of ['the owner said yes', 'the owner said "ok"']) {
+        assert.equal(problem(await send(allowLine(rule, reason, command), { tool }), 'deny', rule), '', `${tool}: ${reason}`);
+      }
+      for (const reason of ['the owner said "yes"', 'the owner said \u201cyes\u201d']) {
+        taken(await send(allowLine(rule, reason, command), { tool }), rule, `${tool}: ${reason}`);
+      }
+      const refused = (await send(command, { tool })).decision.permissionDecisionReason;
+      assert.ok(refused.includes(`# kaizen-allow ${rule}: "<owner words>"`), `${tool}: ${refused}`);
+      assert.doesNotMatch(refused, /<reason>/, tool);
+    }
+    const sub = await shipped(command, { agent: 'worker' });
+    assert.equal(problem(sub, 'deny', rule), '');
+    assert.doesNotMatch(sub.decision.permissionDecisionReason, /kaizen-allow/);
+  });
+}
+
+test('owner words: plain, no quotes, then quotes in one session: refused, refused, taken', async () => {
+  for (const [rule, command] of OWNER_CASES) {
+    const home = fs.mkdtempSync(path.join(root, 'home-'));
+    fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards: { 'danger-guard': { mode: 'enforce' } } }));
+    const call = (line) => send(line, { env: { KAIZEN_GUARD_HOME: home }, raw: { hook_event_name: 'PreToolUse', session_id: 'order', cwd: R, tool_name: 'Bash', tool_input: { command: line } } });
+    for (const line of [command, allowLine(rule, 'the owner said so', command)]) {
+      assert.equal((await call(line)).decision?.permissionDecision, 'deny', `${rule}: ${line}`);
+    }
+    const last = await call(allowLine(rule, 'the owner said "go on"', command));
+    assert.deepEqual([last.status, last.stdout], [0, ''], rule);
+  }
+});
+
+test('owner words: every other rule answers an allow line with no quotes as it did', async () => {
+  const dir = sedDir(SED_FILES);
+  // rule -> [command, what its allow line with no quotes gets, options]
+  const OTHERS = {
+    'unknown-command': ['sudo rm -rf x', 'allow'],
+    'subagent-git': ['git commit -m x', 'deny', { agent: 'worker' }],
+    'recursive-delete': ['rm -rf <R>/data', 'allow'],
+    'delete-unrecoverable': ['rm <R>/untracked.txt', 'allow'],
+    'delete-recoverable': ['rm <REPO>/clean.txt', 'info', { cwd: REPO }],
+    push: ['git push origin main', 'deny'],
+    'force-push': ['git push --force origin main', 'deny'],
+    'process-kill': ['pkill node', 'deny'],
+    'subagent-process-kill': ['pkill node', 'deny', { agent: 'worker' }],
+    'sql-no-where': ['psql -c "DELETE FROM users"', 'allow'],
+    'git-add-sensitive': ['git add .env', 'allow'],
+    'sed-inplace-crlf': [`sed -i s/one/1/ ${dir}/crlf.md`, 'allow'],
+    'stdin-wait': ['cat > out.txt', 'allow'],
+  };
+  const named = /const NAMES = \[([\s\S]*?)\];/.exec(fs.readFileSync(guard, 'utf8'))[1].match(/[a-z][a-z-]+/g);
+  assert.deepEqual([...Object.keys(OTHERS), ...OWNER_CASES.map(([rule]) => rule)].sort(), named.sort(), 'every rule of the guard is listed');
+  const cases = Object.entries(OTHERS);
+  const results = await pool(cases, ([rule, [command, , opts]]) => send(allowLine(rule, 'the owner said so', command), opts));
+  cases.forEach(([rule, [, answer]], i) => {
+    if (answer === 'deny') assert.equal(problem(results[i], 'deny', rule), '', rule);
+    else assert.deepEqual([results[i].status, results[i].stdout, rowsOf(results[i], rule)], [0, '', [answer]], rule);
+  });
 });

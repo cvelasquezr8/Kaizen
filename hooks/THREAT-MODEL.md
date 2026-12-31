@@ -31,8 +31,8 @@ A rule in log mode blocks nothing today: it records a would-deny or a would-ask 
 Hatches and repeats (`lib/README.md`, `lib/guard-core.mjs`):
 - The main thread can pass a rule with a hatch line at the top of a command, except the rows marked "no hatch". A subagent cannot, and a file tool such as `Read` has no command line, so no hatch.
 - After one caller is denied twice by the same enforced rule, its third try is denied even with a valid hatch.
-- Logged would-denies also count toward the ceiling of 20 per session. Past it an enforced rule that is not critical answers `ask`, unless the repeat limit already denies.
-- Of the hatches, only a `process-kill` one that quotes the owner passes both limits. An allowlist entry in `guards.json` can also pass a rule that reports what it matched, such as a plain push or a file path, and neither limit applies to it.
+- Logged would-denies also count toward the ceiling of 20 per session. Past it an enforced rule that is not critical answers `ask`, unless the repeat limit already denies. A hatch named in the next line passes this ceiling and the repeat limit.
+- Of the hatches, only one that quotes the owner for `process-kill`, `git-clean`, `reset-hard`, `no-verify` or `protected-branch-delete` (`danger-guard`), or for `workflow-phrase`, `secret-token`, `diff-secret-token` or `ai-attribution` (`commit-guard`), passes both limits. An allowlist entry in `guards.json` can also pass a rule that reports what it matched, such as a plain push or a file path, and neither limit applies to it.
 
 Policy, not yet built: on a command the parser cannot read, only the zero-exception rules fail closed; every other rule fails open and logs.
 
