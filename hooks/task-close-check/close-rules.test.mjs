@@ -12,7 +12,7 @@ import { RULES as PLAN_RULES } from '../../tools/approve-work/plan-rules.mjs';
 import { shellWord, tierOf } from '../../tools/compliance/compliance.mjs';
 import { rowsWritten } from '../../tools/compliance/close-steps.mjs';
 import { readLedger } from '../../tools/metrics/ledger.mjs';
-import { askRules, placeOfSave, RULES } from './close-rules.mjs';
+import { askRules, placeOfSave, RULES, sessionFacts } from './close-rules.mjs';
 
 // The shipped table may be empty, so the hook under test is a copy of hooks/ and tools/ whose table holds the rules below.
 // They read their proofs from marker files in the item folder.
@@ -2237,6 +2237,48 @@ test('shell: crafted commands cost the Stop no refusal of the other rules, and t
   assert.ok(lines.includes(searchLine), r.stderr.slice(0, 2000));
   assert.deepEqual(lines.filter((l) => l.includes('reading budget')), [BUDGET_LINE]);
   assert.ok(took < 5000, `${took} ms`);
+});
+
+// A command of exactly that many characters.
+const sized = (head, length) => head + 'x'.repeat(length - head.length);
+
+test('shell: a save command over 64 KB is not parsed and counts as a save that may have run', () => {
+  for (const tool of ['Bash', 'PowerShell']) {
+    const place = (command, failed) => placeOfSave({ pos: 4, command, tool, failed });
+    // At the limit it is still parsed: a save stands at its own command, and a search is none.
+    assert.equal(place(sized('engram save a ', 64 * 1024)), 4.5, tool);
+    assert.equal(place(sized('engram search ', 64 * 1024)), -1, tool);
+    assert.equal(place(sized('engram search ', 64 * 1024 + 1)), 5, tool);
+    assert.equal(place(sized('engram search ', 64 * 1024 + 1), true), -1, tool);
+  }
+});
+
+test('shell: a line over 64 KB counts as a memory search that may have run, and claims no git folder', () => {
+  const cwd = slashed(path.resolve('repo'));
+  const facts = (command) => sessionFacts({ skillsUsed: [], launches: [], cwd, shellRuns: [{ command, cwd, tool: 'Bash' }], memoryAnswers: [{ tool: 'Bash', at: 1, command }] });
+  for (const [length, read] of [[64 * 1024, true], [64 * 1024 + 1, false]]) {
+    // Parsed at the limit, so a line that only gets an entry is no search there.
+    assert.deepEqual(facts(sized('node /k/memory-fallback.mjs search ', length)).memoryReads, [{ tool: 'Bash', at: 1 }], `${length}`);
+    assert.deepEqual(facts(sized('node /k/memory-fallback.mjs get ', length)).memoryReads, read ? [] : [{ tool: 'Bash', at: 1 }], `${length}`);
+    assert.deepEqual(facts(sized('git log ', length)).gitFolders, read ? [cwd] : [], `${length}`);
+  }
+});
+
+test('shell: a save command of megabytes leaves an older refusal in time, in both shells', (t) => {
+  for (const tool of ['Bash', 'PowerShell']) {
+    for (const [unit, length] of [['A=1 ', 1024 * 1024], [';a', 5 * 1024 * 1024]]) {
+      const w = shelled(t);
+      const [edit] = w.closing(['T1']);
+      const command = `engram save x; ${unit.repeat(length / unit.length)}`;
+      const from = performance.now();
+      const r = w.stop({ calls: [edit, byShell(w, command, { tool })] });
+      const took = Math.round(performance.now() - from);
+      const what = `${tool} ${JSON.stringify(unit)}: ${took} ms`;
+      ran(r, 2);
+      assert.ok(stderrLines(r).includes(`${path.join(w.dir, 'STATUS.md')}: no mcp__engram__mem_save call after the last STATUS.md edit`), what);
+      assert.ok(took < 3000, what);
+    }
+  }
 });
 
 test('shell: a reader that fails claims nothing and takes no other rule with it', (t) => {

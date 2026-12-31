@@ -30,6 +30,7 @@ import { findColumns, plain } from '../lib/board-rows.mjs';
 import { hookRules, logDecision, withState } from '../lib/guard-core.mjs';
 import { SAFE_ENV } from '../lib/safe-git.mjs';
 import { gitArgs, parse } from '../lib/shell-parse.mjs';
+import { LONGEST } from '../../tools/compliance/close-steps.mjs';
 import {
   auditFiles, contradicts, deliveredIn, errorText, isLensReport, isLinked, kindReports, legacyReports, lensReports, mustRead, readFindings,
   readReport, RECHECK, reportNames, sameWork, shellWord, taskGaps, there, tierOf, verdictRound,
@@ -526,8 +527,9 @@ function addGitFolders(found, { command, tool }, start) {
 function gitFoldersOf(runs, cwd) {
   const found = new Set();
   for (const run of runs) {
-    // Only a line that names git is parsed, so that a long transcript stays cheap.
-    if (!/git/i.test(run.command)) continue;
+    // Only a line that names git is parsed, so that a long transcript stays cheap, and none so long that the hook could be
+    // stopped before it refuses anything: a folder that was not read is not claimed.
+    if (run.command.length > LONGEST || !/git/i.test(run.command)) continue;
     try {
       addGitFolders(found, run, slashed(path.resolve(run.cwd ?? cwd ?? '.')));
     } catch { /* a line that cannot be parsed adds nothing */ }
@@ -538,6 +540,8 @@ function gitFoldersOf(runs, cwd) {
 // Whether the line ran a search of the memory fallback: a node command, not a text that only names one, and not one right
 // behind `||`, which may never have run.
 function searchesMemory({ command, tool }) {
+  // One too long to parse counts as a search: it may have run, and asking for another would be for nothing.
+  if (command.length > LONGEST) return true;
   try {
     return parse(command, shellOf(tool)).commands.some(({ name, argv }, nth, all) => {
       const at = argv.findIndex((word, i) => i > 0 && !word.startsWith('-'));
@@ -566,6 +570,9 @@ const RUNNER = /(?:^|[\\/])(?:node|rtk|timeout)(?:\.exe)?$/i;
 // so no close is then read either, and nobody is asked for a save that was not looked at.
 export function placeOfSave({ pos, failed, command, tool, budget }) {
   if (command === undefined) return failed ? -1 : pos;
+  // Parsing a command of megabytes can outlast the hook, which then refuses nothing at all. One that long is not parsed
+  // and counts as a save that may have run, as one the parser cannot read does.
+  if (command.length > LONGEST) return failed ? -1 : pos + 1;
   if (budget && !budget.take(command.length)) return -1;
   let commands;
   try {

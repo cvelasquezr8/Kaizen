@@ -101,7 +101,7 @@ export function closesOf(ledger, id, after) {
 // have closed a task; these two rules name a missing proof, so they need the write itself: the done state, in the row of that
 // id, in what the call writes into the board. What is not plain counts as no write, as a missed close costs less than a wrong
 // stop. The commands are split by the parser of the hooks, never here.
-const LONGEST = 64 * 1024;
+export const LONGEST = 64 * 1024;
 // What the readers of those two rules may spend in one Stop, all of them together: the characters they read, every pass
 // counted, and the time. A hook stopped for its time refuses nothing at all, so once either is spent the rest is left
 // unread and claims nothing: a close not seen costs less.

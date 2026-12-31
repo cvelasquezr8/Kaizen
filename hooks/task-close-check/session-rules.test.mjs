@@ -2337,11 +2337,12 @@ test('ladder: by an edit tool, by a shell command with an absolute path and with
   const failing = (w, file, end) => committed(w.co, { at: sinceChange(file, 0), end: sinceChange(file, end), command: `echo x >> ${SECOND}; exit 1`, failed: true });
   asked('a command that failed after it wrote', (w, file) => failing(w, file, 1));
   asked('a later call that failed', (w, file) => [...edited(file), ...committed(w.co, { command: `echo x >> ${SECOND}`, failed: true })]);
-  // A very long word, and very many dates on one line, cost no time that grows with their square.
+  // A very long word, and very many dates on one line, cost no time that grows with their square. A command over 64 KB is not
+  // parsed, so the lesson it writes is not asked for.
   const long = ladderWorld(t);
   long.put(SECOND, cueLesson('k'));
   const heavy = `echo ${'a'.repeat(300_000)} '${'2026-01-01-x '.repeat(100_000)}' >> ${SECOND}`;
-  refused(long.stop(committed(long.co, { command: heavy }), { run: (program, args, options) => spawnSync(program, args, { ...options, timeout: 30_000 }) }), [ladderLine(long.co)], 'a long command');
+  nothing(long, long.stop(committed(long.co, { command: heavy }), { run: (program, args, options) => spawnSync(program, args, { ...options, timeout: 30_000 }) }), 'a long command');
 
   quiet('an edit that failed', (w, file) => committed(w.base, { tool: 'Write', failed: true }).map((l) => l.replace('"command":"git commit -qm c"', `"file_path":${JSON.stringify(file)}`)));
   quiet('a command that failed before the change', shell(() => `echo x >> ${SECOND}`, { ...inside, failed: true }));
@@ -2402,6 +2403,23 @@ for (const name of Object.keys(fs).filter((key) => key.endsWith('Sync') && typeo
     ...edited({ path: file }),
   ]));
   assert.deepEqual(w.made(), [`would-deny handoff ${ALPHA} context ${when(1)}`]);
+});
+
+test('decide, ladder: a command over 64 KB is not parsed, so it claims no commit and no written lesson', (t) => {
+  // A command of exactly that many characters.
+  const sized = (head, length, tail = '') => head + 'x'.repeat(length - head.length - tail.length) + tail;
+  for (const [length, read] of [[64 * 1024, true], [64 * 1024 + 1, false]]) {
+    const commit = skillWorld(t);
+    commit.commit(2, DEMO_SKILL);
+    const asked = commit.stop(committed(commit.dir, { command: sized('git commit -qm ', length) }));
+    if (read) refused(asked, [changed('demo')], `${length}`);
+    else nothing(commit, asked, `${length}`);
+    const lesson = ladderWorld(t);
+    lesson.put(SECOND, cueLesson('k'));
+    const written = lesson.stop(committed(lesson.co, { command: sized('echo ', length, ` >> ${SECOND}`) }));
+    if (read) refused(written, [ladderLine(lesson.co)], `${length}`);
+    else nothing(lesson, written, `${length}`);
+  }
 });
 
 test('ladder: the lesson corrected asks nothing, changed again and wrong in another text asks again, and deleted asks nothing', (t) => {
