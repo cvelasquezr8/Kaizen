@@ -20,8 +20,8 @@
 //   path that only a variable holds, or written from a quoted PowerShell string that is no here-string
 // - PowerShell text held in a variable, a `pwsh -File` script, and a loop written as `for (;;)`
 // - a wrapper other than the ones listed below, such as `env` or `nohup` behind one of them
-// - what follows a regular expression that starts a line and holds a quote or a comment opener
-// A 200,000 character script inside three nested shells takes seconds, as each level reads it again; real calls read far less, and the guard allows 15 s.
+// - the rest of a line that starts with a regular expression, if that holds a quote or comment opener or ends in an operator or opening bracket
+// A long text in nested shells or substitutions is read again at each level and can outlast the guard, so danger-guard hands over at most 64 KB; real calls read far less.
 import { parse } from '../lib/shell-parse.mjs';
 
 const MAX_TEXT = 200000;
