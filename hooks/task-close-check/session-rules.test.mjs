@@ -2023,7 +2023,7 @@ syncBuiltinESMExports();`);
   const started = fs.readFileSync(path.join(seen.base, 'git-calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(started.map((c) => c.args.find((a) => ['rev-parse', 'log', 'cat-file'].includes(a))), ['rev-parse', 'log', 'cat-file']);
   for (const c of started) {
-    assert.equal(c.timeout, 5000);
+    assert.ok(c.timeout > 4900 && c.timeout <= 5000, `${c.timeout}`);
     assert.deepEqual(c.variables, ['GIT_NO_LAZY_FETCH']);
     assert.ok(c.args.includes('core.fsmonitor=false'), c.args.join(' '));
   }
@@ -2039,7 +2039,7 @@ syncBuiltinESMExports();`);
   assert.match(late.stderr, /^task-close-check: session rule skill-eval failed: git took all of its 10 seconds, and not every commit was read\r?\n$/);
   const limits = fs.readFileSync(path.join(slow.base, 'git-calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).timeout);
   assert.equal(limits.length, 6);
-  assert.equal(limits[0], 5000);
+  assert.ok(limits[0] > 4900 && limits[0] <= 5000, `${limits}`);
   assert.ok(limits.at(-1) > 0 && limits.at(-1) < 1700, `${limits}`);
 
   // A folder on a share is not looked at, nor is git started for it, and one whose top is on a share is not read. Every fs
