@@ -33,8 +33,8 @@
 // that one or another, also one that failed or one that names the folder apart, as in `cd handoffs && sed -i s/a/b/ <name>`.
 // A command runs from its call to its result, or up to 10 minutes after a call with no result, with 2 seconds to each side; for
 // handoff the calls are at the crossing or later too.
-// Still wrong: a file that another session changes while such a command runs counts, also in the 10 minutes of a call whose
-// result stands before it or that is written twice. Still missed: a handoff that was changed later, before the Stop, by another
+// Still wrong: a file that another session changes while such a command runs, or waits and is refused, counts, also in the 10
+// minutes of a call whose result stands before it or that is written twice. Still missed: a handoff that was changed later, before the Stop, by another
 // session or by a command of this one that does not hold both its folder and its name (a pattern, git pull, a cd of an earlier
 // call), what a command in the background writes after its result, a handoff that only commands that failed name with its
 // folder, and on Windows Copy-Item over a file that is there, as it keeps both times.
