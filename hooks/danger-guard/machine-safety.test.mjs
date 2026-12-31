@@ -57,6 +57,9 @@ test('wsl-pipe records mkfifo and mknod run inside Ubuntu', () => {
     'echo /tmp/p | wsl -d Ubuntu --exec xargs mkfifo',
     'echo p | wsl xargs -n 1 mkfifo',
     "wsl -d Ubuntu --exec bash -c 'echo p | xargs mkfifo'",
+    // the braces of a placeholder open and close no group
+    'seq 3 | wsl -d Ubuntu --exec xargs -I{} mkfifo /tmp/{}',
+    'seq 3 | wsl -d Ubuntu --exec xargs -I {} mkfifo /tmp/{}',
   ]);
   records([
     'wsl -d Ubuntu --exec mkfifo /tmp/p',
@@ -75,7 +78,24 @@ test('wsl-pipe records the words inside the script a shell gets with -c', () => 
     // a group of flags that ends in o takes the next word as its value
     "wsl -d Ubuntu --exec bash -euo pipefail -c 'mkfifo /tmp/p'",
   ]);
-  ignores(["wsl -d Ubuntu --exec bash -euo pipefail -c 'grep mkfifo f'"]);
+  // the code is the first word after all the options, and some of them take a word of their own
+  records([
+    "wsl -d Ubuntu --exec bash -O extglob -c 'mkfifo /tmp/p'",
+    "wsl -d Ubuntu --exec bash +O extglob -c 'mkfifo /tmp/p'",
+    "wsl bash -O extglob -c 'mkfifo /tmp/p'",
+    "wsl -- bash -O extglob -c 'mkfifo /tmp/p'",
+    "wsl -d Ubuntu --exec bash -ceuo pipefail 'mkfifo /tmp/p'",
+    "wsl bash -ceuo pipefail 'mkfifo /tmp/p'",
+    "wsl -d Ubuntu --exec bash -oc pipefail 'mkfifo /tmp/p'",
+    "wsl -d Ubuntu --exec bash -c -e 'mkfifo /tmp/p'",
+    "wsl -d Ubuntu --exec bash --rcfile f -c 'mkfifo /tmp/p'",
+  ]);
+  ignores([
+    "wsl -d Ubuntu --exec bash -euo pipefail -c 'grep mkfifo f'",
+    "wsl -d Ubuntu --exec bash -ceuo pipefail 'grep mkfifo f'",
+    "wsl -d Ubuntu --exec bash -O extglob -c 'grep mkfifo f'",
+    "wsl -d Ubuntu --exec bash -n -O extglob -c 'mkfifo /tmp/p'",
+  ]);
 });
 
 test('wsl-pipe records a heredoc fed to a shell', () => {
@@ -90,6 +110,10 @@ test('wsl-pipe records a heredoc fed to a shell', () => {
     "wsl -d Ubuntu --exec bash <<< 'mkfifo /tmp/p'",
     "echo 'mkfifo /tmp/p' | wsl -d Ubuntu --exec bash",
     "printf 'set -e\\nmkfifo /tmp/p\\n' | wsl -d Ubuntu --exec sh -s",
+    // or what a group in braces prints
+    "{ echo 'mkfifo /tmp/p'; } | wsl -d Ubuntu --exec bash",
+    "{ echo 'mkfifo /tmp/p'; echo ls; } 2>/dev/null | wsl bash",
+    lines('{', "  echo 'mkfifo /tmp/p'", '} 2>&1 | wsl -d Ubuntu --exec bash'),
   ]);
   records([
     here('mkfifo /tmp/p', '| wsl -d Ubuntu --exec bash -s'),
@@ -99,6 +123,10 @@ test('wsl-pipe records a heredoc fed to a shell', () => {
     "wsl -d Ubuntu --exec cat <<< 'mkfifo /tmp/p'",
     "echo 'mkfifo /tmp/p' | wsl -d Ubuntu --exec grep mkfifo",
     "printf 'mkfifo /tmp/p\\n' | wsl -d Ubuntu --exec bash -n",
+    "{ echo 'mkfifo /tmp/p'; } | wsl -d Ubuntu --exec grep mkfifo",
+    // only what the group itself sends on: not what stands before it, nor what goes to a file inside it
+    "echo 'mkfifo /tmp/p'; { echo ls; } | wsl -d Ubuntu --exec bash",
+    "{ echo 'mkfifo /tmp/p' > notes.md; echo ls; } | wsl -d Ubuntu --exec bash",
   ]);
 });
 
@@ -125,6 +153,11 @@ test('wsl-pipe records a script that the call writes and runs', () => {
     written(script, 'wsl -d Ubuntu --exec bash /mnt/c/x/mk.sh', 'C:/x/mk.sh'),
     written(script, 'wsl -d Ubuntu --exec sh -c "cd /tmp/x && sh mk.sh"', '/tmp/x/mk.sh'),
     written(script, 'wsl -d Ubuntu --exec bash /tmp/y/mk.sh', '"$D/mk.sh"'),
+    // a group in braces writes the file, whole, with what stands inside it
+    "{ echo 'set -e'; echo 'mkfifo /tmp/p'; } > mk.sh; wsl -d Ubuntu --exec bash mk.sh",
+    lines('{', "  echo 'set -e'", '  cat <<E', 'mkfifo /tmp/p', 'E', '} >> mk.sh', 'wsl -d Ubuntu --exec bash mk.sh'),
+    "{ echo 'mkfifo /tmp/p'; { echo ls; }; } > mk.sh; wsl -d Ubuntu --exec bash mk.sh",
+    "if true; then { echo 'mkfifo /tmp/p'; } > mk.sh; fi; wsl -d Ubuntu --exec bash mk.sh",
   ]);
   records([
     lines(here('mkfifo /tmp/p', '| Set-Content -NoNewline mk.sh'), 'wsl -d Ubuntu --exec bash mk.sh'),
@@ -204,6 +237,8 @@ test('wsl-pipe leaves no record for text written to a file that the call does no
     // the same name in another folder is another file
     written(script, 'wsl -d Ubuntu --exec bash bin/a.sh', 'docs/a.sh'),
     "printf 'mkfifo /tmp/p\\n' > docs/a.sh; wsl -d Ubuntu --exec bash bin/a.sh",
+    "{ echo 'mkfifo /tmp/p'; } > notes.md; wsl -d Ubuntu --exec cat notes.md",
+    "{ echo 'mkfifo /tmp/p'; }; { echo ls; } > mk.sh; wsl -d Ubuntu --exec bash mk.sh",
   ]);
   ignores([
     "Set-Content note.md 'mkfifo /tmp/p inside wsl'",
@@ -229,6 +264,7 @@ test('busy-children records the load scripts that a call writes and runs', () =>
     // printed into the file, or straight into node
     `echo "spawn(process.execPath,['-e','while(true){}'])" > load.mjs; node load.mjs`,
     `printf '%s\\n' "spawn(process.execPath,['-e','while(true){}'])" | node`,
+    `{ echo "spawn(process.execPath,['-e','while(true){}'])"; } > load.mjs; node load.mjs`,
   ]);
   recordsLoop([
     lines(here(load(), '| Set-Content load.mjs'), 'node load.mjs'),
@@ -253,6 +289,12 @@ test('busy-children records the other ways to hand the loop to a child', () => {
     written("spawn(NODE, ['-e', 'while(true){}']);"),
     written("spawn('cmd', ['/c', 'node', '-e', 'while(true){}']);"),
     written("spawn('sh', ['-c', 'node -e \"while(1);\"']);"),
+    // an argument that is no string may be node, also behind another program
+    written("spawn('timeout', ['60', process.execPath, '-e', 'while(true){}']);"),
+    written("spawn('nohup', [process.execPath, '-e', 'while(true){}']);"),
+    written("spawn('taskset', ['-c', '0', NODE, '-e', 'while(true){}']);"),
+    written("spawn('time', [process.argv[0], '-e', 'while(true){}']);"),
+    written("spawn('cmd', ['/c', nodePath(), '-e', 'while(true){}']);"),
     // the code joined from several strings
     written("spawn(process.execPath, ['-e', 'const e=Date.now()+5e4;' + 'while(Date.now()<e);']);"),
     written("spawn(process.execPath, ['-e', 'const e=Date.now()+' + ms + ';while(Date.now()<e);']);"),
@@ -274,6 +316,11 @@ test('busy-children records the other ways to hand the loop to a child', () => {
     written(load('while(process.hrtime.bigint()<e);')),
     written(load('while(process.hrtime(s)[0]<5);')),
     written(load('while(!0){}')),
+    // a regular expression opens no comment, and a division stays a division
+    written(load('const r=/[/*]/;while(true){}')),
+    written("spawn(process.execPath, ['-e', String.raw`const r=/a\\//;while(true){}`]);"),
+    written(load('const h=(a+b)/2;while(Date.now()<e);const k=h/2')),
+    written("const n = total\n  / 8; spawn(process.execPath, ['-e', 'while(true){}']);"),
   ]);
   recordsLoop([`node -e "require('child_process').spawn('node', ['-e', 'while(true){}'])"`], 'PowerShell');
 });
@@ -288,6 +335,9 @@ test('busy-children leaves no record when the call lowers the child, and records
     written(load(EMPTY_LOOP, 'os.setPriority(kids[kids.length - 1].pid, 19);')),
     written(load(EMPTY_LOOP, "os.setPriority(kids[0]['pid'], 19);")),
     written("os.setPriority(spawn(process.execPath, ['-e', 'while(true){}']).pid, 19);"),
+    // a regular expression between the start and the lowering hides neither
+    written(load(EMPTY_LOOP, "t.replace(/[/*]/g, ''); for (const k of kids) os.setPriority(k.pid, 19);")),
+    written(load(EMPTY_LOOP, "u.replace(/^https?:\\/\\//, ''); os.setPriority(kids[0].pid, 19);")),
   ]);
   recordsLoop([
     written(load(EMPTY_LOOP, 'os.setPriority(os.constants.priority.PRIORITY_LOW);')),
@@ -322,6 +372,9 @@ test('busy-children leaves no record for a child loop whose body does work', () 
     written(load('while(Date.now()<e){work()} // not while(true){}')),
     written(load('while(Date.now()<e){work()} /* not while(true){} */')),
     written(load('while(i<10){/* while(true){} */ i++}')),
+    // nor does a brace or a quote inside a regular expression end or open anything
+    written(load('do{ s=/}/ }while(Date.now()<e);')),
+    written('spawn(process.execPath, ["-e", "do{ s=/\'/.test(x) }while(Date.now()<e);"]);'),
   ]);
 });
 
@@ -345,6 +398,7 @@ test('busy-children leaves no record for the words in a file that the call does 
     // -e given to a program that is not node
     written("spawn('grep', ['-e', 'while(true){}', 'f']);"),
     written("spawnSync('rg', ['-e', 'while(true);', 'src']);"),
+    written("spawn('timeout', ['60', 'grep', '-e', 'while(true){}', 'f']);"),
     written("execSync(\"grep -e 'while(true);' src\");"),
     // a text that is not the code of -e
     written("spawn(process.execPath, ['-e', 'work()', 'while(true){}']);"),
@@ -360,6 +414,24 @@ test('each rule answers a text of 200,000 characters in under 500 ms of processo
   const fill = (head, part, tail = '') => head + part.repeat(Math.floor((LIMIT - head.length - tail.length) / part.length)) + tail;
   const node = (head, part, tail = '') => fill(`cat > a.mjs <<'EOF'\nspawn(x, ['-e', 'while(true){}']);\n${head}`, part, `${tail}\nEOF\nnode a.mjs`);
   const PIPE = 'wsl mkfifo p\n';
+  const BOTH = 'wsl mkfifo p # while -e\n'; // both rules read such a text
+  // parts with a number each, as many as fit; the closing part of each, if any, comes after all of them
+  const numbered = (head, open, close = () => '') => {
+    const opened = [];
+    const closed = [];
+    for (let i = 0, size = head.length; (size += open(i).length + close(i).length) <= LIMIT; i++) {
+      opened.push(open(i));
+      closed.unshift(close(i));
+    }
+    return { head, opened, closed };
+  };
+  const joined = ({ head, opened, closed }) => head + opened.join('') + closed.join('');
+  // a script that runs the next one, over and over
+  const start = `${BOTH}sh c0\n`;
+  const echoed = numbered(start, (i) => `echo sh c${i + 1}>c${i}\n`);
+  const heredocs = numbered(start, (i) => `cat>c${i}<<E\nsh c${i + 1}\nE\n`);
+  const reversed = joined({ ...echoed, opened: echoed.opened.toReversed() });
+  const half = 'x '.repeat(LIMIT / 4);
   const texts = [
     ['wsl-pipe', fill(PIPE, 'mkfifo -x; ')],
     ['wsl-pipe', fill(PIPE, '$(')],
@@ -379,6 +451,28 @@ test('each rule answers a text of 200,000 characters in under 500 ms of processo
     ['busy-children', node("spawn(x, ['-e', '", 'do{x}while(1);', "'])")],
     ['busy-children', node('spawn(', "'x'+")],
     ['busy-children', node('spawn(', '[a,')],
+    // scripts inside scripts
+    ['wsl-pipe', joined(echoed)],
+    ['wsl-pipe', joined(heredocs)],
+    ['wsl-pipe', reversed],
+    ['wsl-pipe', joined(numbered(BOTH, (i) => `bash <<A${i}\n`, (i) => `A${i}\n`))],
+    ['wsl-pipe', joined(numbered(BOTH, (i) => `bash <<A${i}\n`))],
+    ['wsl-pipe', fill(BOTH, `bash -c 'bash -c "bash -c ls"'\n`)],
+    ['wsl-pipe', fill(BOTH, `bash <<< "bash <<< 'ls'"\n`)],
+    ['wsl-pipe', fill(BOTH, 'bash <<A\nbash <<B\nbash <<C\nls\nC\nB\nA\n')],
+    // groups in braces, one after another and one inside another
+    ['wsl-pipe', fill(BOTH, ';}')],
+    ['wsl-pipe', fill(BOTH, '{\n')],
+    ['wsl-pipe', fill(BOTH, '{ echo a; }>f;')],
+    ['wsl-pipe', joined(numbered(`${BOTH}{\necho ${half}\n}|cat\n`, () => '{\n', () => 'echo x\n}|cat\n'))],
+    // one input handed to many commands, and copied along many pipes
+    ['wsl-pipe', fill(`${BOTH}bash -c '${'node;'.repeat(LIMIT / 10)}' <<E\n`, 'x ', '\nE\n')],
+    ['wsl-pipe', fill(`${BOTH}bash -c '${'cat|'.repeat(LIMIT / 8)}cat' `, '<<A ', '\n')],
+    ['busy-children', node("spawn(x, ['-e', '", '=/[', "'])")],
+    ['busy-children', node('spawn(', '  /')],
+    ['busy-children', node('spawn(', '(/')],
+    // one long script written to many files
+    ['busy-children', fill(`cat <<'E' | tee ${'a '.repeat(LIMIT / 8)}b.mjs\nspawn(x, ['-e', 'while(true){}']);\n//`, 'x', '\nE\nnode b.mjs\n')],
   ];
   for (const [i, [kind, text, tool = 'Bash']] of texts.entries()) {
     assert.ok(text.length <= LIMIT, `text ${i} is too long to be read whole`);
@@ -391,6 +485,13 @@ test('each rule answers a text of 200,000 characters in under 500 ms of processo
       if (rule.name === kind) assert.equal(found?.verdict, 'deny', `${rule.name}, text ${i} is read to its end`);
     }
   }
+  // the work is capped: the check reads 16 texts, the call itself among them, and walks the written scripts 4 times
+  const scripts = (count) => lines(...Array.from({ length: count }, (_, i) => written(i === count - 1 ? 'mkfifo /tmp/p' : 'ls', `wsl sh s${i}.sh`, `s${i}.sh`)));
+  records([scripts(8), scripts(15)]);
+  ignores([scripts(16)]);
+  const linked = (count) => lines('wsl sh c0', ...Array.from({ length: count }, (_, i) => `echo '${i === count - 1 ? 'mkfifo /tmp/p' : `sh c${i + 1}`}' > c${i}`));
+  records([linked(3), linked(4)]);
+  ignores([linked(5), linked(40)]);
   const pad = `#${'x'.repeat(LIMIT)}\n`;
   records([`wsl -d Ubuntu --exec mkfifo /tmp/p\n${pad}`]);
   ignores([`${pad}wsl -d Ubuntu --exec mkfifo /tmp/p`]);
