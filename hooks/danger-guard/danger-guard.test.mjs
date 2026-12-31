@@ -2137,26 +2137,40 @@ test('machine safety: 21 recorded calls in a session leave a reset-hard refusal 
   ]);
 });
 
-test('machine safety: a command over 65,536 characters is not read by the two rules, and the slow nested shape keeps a refusal in time', async (t) => {
+test('machine safety: a command over 65,536 characters is not read by the two rules, whoever calls, in both shells', async () => {
   const MAX = 64 * 1024;
-  const padded = (length) => `${PIPE} #`.padEnd(length, 'x');
-  await recordedOnly(padded(MAX), 'wsl-pipe');
-  await unrecorded(padded(MAX + 1));
+  const padded = (call, length) => `${call}\n#`.padEnd(length, 'x');
+  for (const tool of ['Bash', 'PowerShell']) {
+    for (const [call, rule] of [[PIPE, 'wsl-pipe'], [WRITTEN[tool](loadScript()), 'busy-children']]) {
+      await recordedOnly(padded(call, MAX), rule, { tool });
+      await recordedOnly(call, rule, { tool, agent: 'worker' });
+      await unrecorded(padded(call, MAX + 1), { tool });
+    }
+  }
+});
+
+test('machine safety: a refusal stands however late the two rules end', async () => {
   // nested substitutions around a long text: it is read again at each level. The last line holds the words both rules look for first.
-  const nested = (length) => {
-    const head = `git reset --hard\n${'bash <<< x -c "eval $('.repeat(4)}`;
-    const tail = `${')"'.repeat(4)}\n# wsl mkfifo while -e`;
-    const room = length - head.length - tail.length;
-    return head + 'a;'.repeat(Math.floor(room / 2)) + ' '.repeat(room % 2) + tail;
-  };
-  for (const length of [MAX, 200000]) { // one at a time: one such call can take gigabytes of memory
-    const command = nested(length);
-    assert.equal(command.length, length);
-    const from = performance.now();
-    const r = await send(command);
-    const ms = Math.round(performance.now() - from);
-    t.diagnostic(`${length} characters: ${ms} ms`);
-    assert.equal(problem(r, 'deny', 'reset-hard'), '', `${length}`);
-    assert.ok(ms < 15000, `${length} characters took ${ms} ms, and the hook is cut at 15 s`);
+  const head = `git reset --hard\n${'bash <<< x -c "eval $('.repeat(4)}`;
+  const tail = `${')"'.repeat(4)}\n# wsl mkfifo while -e`;
+  const room = 8192 - head.length - tail.length;
+  const command = head + 'a;'.repeat(Math.floor(room / 2)) + ' '.repeat(room % 2) + tail;
+  assert.equal(command.length, 8192);
+  // a budget of 1 ms is over before the first rule is asked, as if the two rules had used it all
+  assert.equal(problem(await send(command, { env: { KAIZEN_GUARD_BUDGET_MS: '1' } }), 'deny', 'reset-hard'), '');
+});
+
+test('machine safety: a call that another rule flags too is answered as without the shape, and a call with no command text is let through', async () => {
+  for (const [command, verdict, rule] of [['git reset --hard', 'deny', 'reset-hard'], ['sudo ls', 'ask', 'unknown-command']]) {
+    const alone = await send(command);
+    for (const text of [`${PIPE}\n${command}`, `${command}\n${PIPE}`]) {
+      const mixed = await send(text);
+      assert.equal(problem(mixed, verdict, rule), '', text);
+      assert.deepEqual([mixed.stdout, rowsIn(mixed.log)], [alone.stdout, [['danger-guard', 'wsl-pipe', 'would-deny'], ...rowsIn(alone.log)]], text);
+    }
+  }
+  for (const tool_input of [undefined, null, {}, { command: null }, { command: Array(70000).fill(1) }, { command: { length: 70000 } }]) {
+    const r = await send('', { raw: { hook_event_name: 'PreToolUse', session_id: 'no-command', cwd: R, tool_name: 'Bash', tool_input } });
+    assert.deepEqual([r.status, r.stdout, r.log], [0, '', []], JSON.stringify(tool_input)?.slice(0, 60));
   }
 });
