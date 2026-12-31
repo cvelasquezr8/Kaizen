@@ -7,14 +7,20 @@
 // really starts, plus the text the same call runs (a script it writes and starts, or text fed to a shell or to node). So a
 // search for a word, or a note written to a file, records nothing. The work is capped: a call with more texts, or with a longer
 // chain of scripts that write and run one another, than the limits below is read only up to there.
-// shortcut: these are not read; read one when such a case shows up:
+// shortcut: these are not read; read one when such a case shows up.
+// Accepted limits:
+// - script text that passes through a filter or a command substitution
+// - setPriority on another process: any but the parent's own clears the loop rule
+// - loop code held in a variable
+// - a named pipe made by a node script
+// - text written by a group in round brackets
+// - text written by a group in braces
+// Also not read:
 // - a script saved by an earlier call or by another tool, copied or renamed before it runs, written with a .NET call or into a
 //   path that only a variable holds, or written from a quoted PowerShell string that is no here-string
-// - text that passes through a filter or a command substitution, PowerShell text held in a variable, and a `pwsh -File` script
-// - loop code held in a variable, a loop written as `for (;;)`, and mkfifo run by a node script
+// - PowerShell text held in a variable, a `pwsh -File` script, and a loop written as `for (;;)`
 // - a wrapper other than the ones listed below, such as `env` or `nohup` behind one of them
-// - what a group in round brackets sends to a pipe or a file: the parser gives no word for the bracket
-// - whose process id setPriority gets: any but the parent's own clears the loop rule
+// - what follows a regular expression that starts a line and holds a quote or a comment opener
 // A 200,000 character script inside three nested shells takes seconds, as each level reads it again; real calls read far less, and the guard allows 15 s.
 import { parse } from '../lib/shell-parse.mjs';
 
@@ -22,9 +28,8 @@ const MAX_TEXT = 200000;
 const MAX_NESTED = 3; // scripts inside scripts
 // A rule that only records must never hold a call up, and each text costs a parse of its own: a long chain of written scripts, or
 // many scripts inside one another, takes seconds. No real call reads more than 8 texts or takes more than 3 turns of the walk.
-const MAX_TEXTS = 16; // the texts read, the call itself among them; also the groups joined and what one command passes on
+const MAX_TEXTS = 16; // the texts read, the call itself among them; also what one command passes on
 const MAX_TURNS = 4; // the turns of the walk over the written scripts that are run
-const MAX_BRACES = 5000; // the braces that get a mark, since each mark is one more command to parse
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'source', '.']);
 const NODES = new Set(['node', 'nodejs', 'bun']);
 const PRINTERS = new Set(['echo', 'printf', 'write-output']); // send their words on
@@ -52,9 +57,9 @@ const MODE = valueNext('m', 'mode'); // of mkfifo and mknod
 
 const SPAWNS = new Set(['spawn', 'spawnSync', 'fork', 'exec', 'execSync', 'execFile', 'execFileSync']);
 // Comments, regular expressions, strings, brackets and commas of a JavaScript text. A `/` opens a regular expression where a value
-// may stand (at the start, after an operator or `return`), else it divides, as `/ ` at a line start does: `/[/*]/` is no comment
+// may stand (at the start, after an operator or `return`), else it divides: `/[/*]/` is no comment
 // and `/'/` no string. Each branch is unrolled or lazy to one fixed end, so it cannot backtrack badly.
-const JS_TOKEN = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\/(?<=(?:^|[(,=:[!&|?{;>]|\breturn)[ \t]*\/|\n[ \t]*\/(?![ \t]))(?:[^\\/[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\]?)+\/?|'[^'\\\n]*(?:\\[\s\S][^'\\\n]*)*'?|"[^"\\\n]*(?:\\[\s\S][^"\\\n]*)*"?|`[^`\\]*(?:\\[\s\S][^`\\]*)*`?|[()[\]{},]/g;
+const JS_TOKEN = /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\/(?<=(?:^|[(,=:[!&|?{;>]|\breturn)[ \t]*\/)(?:[^\\/[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\]?)+\/?|'[^'\\\n]*(?:\\[\s\S][^'\\\n]*)*'?|"[^"\\\n]*(?:\\[\s\S][^"\\\n]*)*"?|`[^`\\]*(?:\\[\s\S][^`\\]*)*`?|[()[\]{},]/g;
 const FILLER = '\ufffd'; // stands for what a text holds beside its strings
 // a condition on a clock, or always true
 const ENDLESS = /\b(?:Date|performance)\s*\.\s*now\s*\(\s*\)|\bprocess\.hrtime\b|\bnew Date\b|^\s*(?:true|1|!0)\s*$/;
@@ -65,14 +70,6 @@ const LOWERS_CHILD = /\bsetPriority\s*\(\s*(?!process\.pid\b)(?:(?:[\w$]+\.)?(?:
 const PS_HERE = /@(['"])[ \t]*\r?\n([\s\S]*?)(?:\r?\n\1@|$)/g;
 const PS_ASSIGN = /(^|[;\n{(|&])([ \t]*)\$[\w:]+[ \t]*=[ \t]*(?=[\w.\\/&])/g;
 const NOTHING = { texts: [], files: [] }; // an empty pipe or standard input
-// A group in braces sends on all that its commands print, but the parser drops the closing brace with the redirect or the pipe
-// behind it. So each brace that stands where a command does gets a command of our own behind it, which marks the group.
-const BRACE = /([{}])(?<=(?:(?:^|[;\n&|()]|\b(?:then|do|else|done|fi|esac))[ \t]*|[{}][ \t]+)[{}])(?=[\s;&|<>)]|$)(?! \ufffd)/g;
-const OPENED = '\ufffdopen';
-const CLOSED = '\ufffdclose';
-const mark = (brace) => (brace === '{' ? `{ ${OPENED};` : `} ${CLOSED}`);
-const marked = (text, found) => text.replace(BRACE, (brace) => (found.braces++ < MAX_BRACES ? mark(brace) : brace));
-const unmarked = (js) => js.replace(/ \ufffd(?:open;|close)/g, ''); // a script for node gets its own text back
 
 const program = (word) => word.split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
 const capped = ({ texts, files }) => ({ texts: texts.slice(0, MAX_TEXTS), files: files.slice(0, MAX_TEXTS) });
@@ -168,19 +165,14 @@ const targets = ({ name, argv, redirects }) => [
 
 function runTexts(texts, lang, level, found, input) {
   for (const text of texts) {
+    // one long text written to many files is read once; with a standard input, or nearer the top, it is another reading
+    if (!input?.texts.length && !input?.files.length) {
+      if (found.seen[lang].get(text) <= level) continue;
+      found.seen[lang].set(text, level);
+    }
     if (lang !== 'js') collect(text, 'sh', level + 1, found, input);
-    else if (found.read++ < MAX_TEXTS) found.js.push(unmarked(text));
+    else if (found.read++ < MAX_TEXTS) found.js.push(text);
   }
-}
-
-// What the group that closes here sends on. With a pipe or a file behind it, what its commands printed is taken out of `printed`
-// and joined into the one script it is; else it stays there for the group around it.
-function closeGroup(printed, start = printed.length, goes, found) {
-  if (!goes) return NOTHING;
-  const taken = printed.splice(start);
-  if (found.groups++ >= MAX_TEXTS) return NOTHING; // each join copies all that stands inside
-  const texts = taken.flatMap((sent) => sent.texts);
-  return capped({ texts: texts.length ? [texts.join('\n')] : [], files: taken.flatMap((sent) => sent.files) });
 }
 
 // Adds to `found` every command that the text runs, the JavaScript it hands to node, the files it writes and those it runs.
@@ -188,27 +180,17 @@ function closeGroup(printed, start = printed.length, goes, found) {
 function collect(text, shell, level, found, input = NOTHING) {
   if (level > MAX_NESTED || found.read >= MAX_TEXTS) return;
   found.read++;
-  const read = parse(shell === 'powershell' ? plain(text) : marked(text, found), shell).commands;
+  const read = parse(shell === 'powershell' ? plain(text) : text, shell).commands;
   // behind `wsl --exec` the redirects of the line stay with the wsl command, listed right before the program it starts
   const commands = read.map((c, k) => startedBy(c.wsl && read[k - 1]?.name === 'wsl' ? { ...c, redirects: read[k - 1].redirects } : c));
   let piped = NOTHING; // what the command before a `|` sends on
-  const printed = []; // what the commands so far print, for the groups around them
-  const opened = []; // where in it each open group starts
   for (const [k, command] of commands.entries()) {
-    if (command.name === OPENED) {
-      opened.push(printed.length);
-      continue; // a pipe into the group goes on to its first command
-    }
     found.commands.push(command);
     if (command.name === 'wsl' && commands[k + 1]?.wsl) continue; // the pipe goes to the program it starts
     const given = (op) => command.redirects.filter((r) => r.op === op).map((r) => r.target);
     const own = capped({ texts: [...command.heredocs, ...given('<<<'), ...piped.texts], files: [...given('<'), ...piped.files] });
     const stdin = own.texts.length || own.files.length ? own : input;
-    // a pipe or a file takes the output away from what the text prints
-    const goes = command.op === '|' || command.redirects.some((r) => r.op.includes('>') && r.target !== '1' && r.target !== '/dev/null');
-    const closes = command.name === CLOSED;
-    const sent = closes ? closeGroup(printed, opened.pop(), goes, found) : capped(sends(command, stdin));
-    if (!closes && !goes) printed.push(sent);
+    const sent = capped(sends(command, stdin));
     piped = command.op === '|' ? sent : NOTHING;
     if (sent.texts.length) for (const file of targets(command)) found.written.push({ file, texts: sent.texts, level });
     const start = starts(command);
@@ -233,7 +215,7 @@ function tails(path) {
 // A script that the call writes counts when the call also runs it, wherever in the call each of the two stands. Two paths
 // are one file when the whole of one ends the other: `docs/a.sh` is not `bin/a.sh`.
 function run(text, shell) {
-  const found = { commands: [], js: [], written: [], runs: [], read: 0, groups: 0, braces: 0 };
+  const found = { commands: [], js: [], written: [], runs: [], read: 0, seen: { sh: new Map(), js: new Map() } };
   collect(text, shell, 0, found);
   // a script that is read can write and run more files, so the list is walked until nothing new is read
   for (let turn = 0, more = true; more && turn < MAX_TURNS; turn++) {

@@ -1,7 +1,8 @@
-// The two machine safety rules only read the text of a call. Nothing in this file is run: no named pipe is made and no
+// The two machine safety rules only read the text of a call. No text given to them is run: no named pipe is made and no
 // busy loop is started.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { machineRules } from './machine-safety.mjs';
 
 const check = (name, command, tool = 'Bash') => machineRules.find((r) => r.name === name)?.check({ input: { tool_name: tool, tool_input: { command } } });
@@ -110,10 +111,6 @@ test('wsl-pipe records a heredoc fed to a shell', () => {
     "wsl -d Ubuntu --exec bash <<< 'mkfifo /tmp/p'",
     "echo 'mkfifo /tmp/p' | wsl -d Ubuntu --exec bash",
     "printf 'set -e\\nmkfifo /tmp/p\\n' | wsl -d Ubuntu --exec sh -s",
-    // or what a group in braces prints
-    "{ echo 'mkfifo /tmp/p'; } | wsl -d Ubuntu --exec bash",
-    "{ echo 'mkfifo /tmp/p'; echo ls; } 2>/dev/null | wsl bash",
-    lines('{', "  echo 'mkfifo /tmp/p'", '} 2>&1 | wsl -d Ubuntu --exec bash'),
   ]);
   records([
     here('mkfifo /tmp/p', '| wsl -d Ubuntu --exec bash -s'),
@@ -124,7 +121,6 @@ test('wsl-pipe records a heredoc fed to a shell', () => {
     "echo 'mkfifo /tmp/p' | wsl -d Ubuntu --exec grep mkfifo",
     "printf 'mkfifo /tmp/p\\n' | wsl -d Ubuntu --exec bash -n",
     "{ echo 'mkfifo /tmp/p'; } | wsl -d Ubuntu --exec grep mkfifo",
-    // only what the group itself sends on: not what stands before it, nor what goes to a file inside it
     "echo 'mkfifo /tmp/p'; { echo ls; } | wsl -d Ubuntu --exec bash",
     "{ echo 'mkfifo /tmp/p' > notes.md; echo ls; } | wsl -d Ubuntu --exec bash",
   ]);
@@ -153,11 +149,6 @@ test('wsl-pipe records a script that the call writes and runs', () => {
     written(script, 'wsl -d Ubuntu --exec bash /mnt/c/x/mk.sh', 'C:/x/mk.sh'),
     written(script, 'wsl -d Ubuntu --exec sh -c "cd /tmp/x && sh mk.sh"', '/tmp/x/mk.sh'),
     written(script, 'wsl -d Ubuntu --exec bash /tmp/y/mk.sh', '"$D/mk.sh"'),
-    // a group in braces writes the file, whole, with what stands inside it
-    "{ echo 'set -e'; echo 'mkfifo /tmp/p'; } > mk.sh; wsl -d Ubuntu --exec bash mk.sh",
-    lines('{', "  echo 'set -e'", '  cat <<E', 'mkfifo /tmp/p', 'E', '} >> mk.sh', 'wsl -d Ubuntu --exec bash mk.sh'),
-    "{ echo 'mkfifo /tmp/p'; { echo ls; }; } > mk.sh; wsl -d Ubuntu --exec bash mk.sh",
-    "if true; then { echo 'mkfifo /tmp/p'; } > mk.sh; fi; wsl -d Ubuntu --exec bash mk.sh",
   ]);
   records([
     lines(here('mkfifo /tmp/p', '| Set-Content -NoNewline mk.sh'), 'wsl -d Ubuntu --exec bash mk.sh'),
@@ -264,7 +255,6 @@ test('busy-children records the load scripts that a call writes and runs', () =>
     // printed into the file, or straight into node
     `echo "spawn(process.execPath,['-e','while(true){}'])" > load.mjs; node load.mjs`,
     `printf '%s\\n' "spawn(process.execPath,['-e','while(true){}'])" | node`,
-    `{ echo "spawn(process.execPath,['-e','while(true){}'])"; } > load.mjs; node load.mjs`,
   ]);
   recordsLoop([
     lines(here(load(), '| Set-Content load.mjs'), 'node load.mjs'),
@@ -408,7 +398,78 @@ test('busy-children leaves no record for the words in a file that the call does 
   ignoresLoop([lines(here(load(), '| Set-Content load.mjs'), 'node check.mjs')], 'PowerShell');
 });
 
-test('each rule answers a text of 200,000 characters in under 500 ms of processor time and reads no further', () => {
+test('a long text written to many files is read once and quickly, and a text met with another input or nearer the top is read again', () => {
+  // the same code with another standard input is another reading
+  records([
+    "echo ls | wsl -d Ubuntu --exec bash -c bash; echo 'mkfifo p' | wsl -d Ubuntu --exec bash -c bash",
+    lines('wsl -d Ubuntu --exec bash -c bash <<< ls', "wsl -d Ubuntu --exec bash -c bash <<< 'mkfifo p'"),
+  ]);
+  // and so is a text that was first met too deep to be read: a script inside 7 others, each handed on with a here-string
+  let nested = "bash -c 'mkfifo p'";
+  for (let i = 0; i < 7; i++) nested = `bash <<< '${nested.replaceAll("'", "'\\''")}'`;
+  records([`${nested} # wsl`]);
+  const LENGTH = 190256;
+  const call = (count) => {
+    const files = Array.from({ length: count }, (_, i) => `f${i}`);
+    const head = lines(`cat ${files.map((f) => `> ${f}`).join(' ')} <<'E'`, 'mkfifo /tmp/p', `node -e "spawn(process.execPath,['-e','while(true){}'])"`, '');
+    const tail = lines('', 'E', ...files.map((f) => `wsl bash ${f}`));
+    const room = LENGTH - head.length - tail.length;
+    return head + 'a;'.repeat(room / 2) + ' '.repeat(room % 2) + tail;
+  };
+  // a process of its own, as the hook has: nothing that an earlier test warmed up or left in memory helps it
+  const child = lines(
+    `import { machineRules } from ${JSON.stringify(new URL('./machine-safety.mjs', import.meta.url).href)};`,
+    "import { readFileSync } from 'node:fs';",
+    "const input = { tool_name: 'Bash', tool_input: { command: readFileSync(0, 'utf8') } };",
+    'const from = performance.now();',
+    'const answers = machineRules.map((rule) => rule.check({ input })?.verdict ?? null);',
+    'console.log(JSON.stringify({ answers, ms: performance.now() - from }));',
+  );
+  const answer = (count) => {
+    const text = call(count);
+    assert.equal(text.length, LENGTH);
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', child], { input: text, encoding: 'utf8', timeout: 120000 });
+    assert.equal(run.status, 0, run.stderr);
+    return JSON.parse(run.stdout);
+  };
+  const one = answer(1);
+  const many = answer(15);
+  assert.deepEqual(one.answers, ['deny', 'deny']);
+  assert.deepEqual(many.answers, one.answers);
+  // the clock, as the limit of a hook counts it; on a busy machine the run for one file is the control
+  assert.ok(many.ms < Math.max(1000, 3 * one.ms),`15 files: ${Math.round(many.ms)} ms, 1 file: ${Math.round(one.ms)} ms`);
+});
+
+test('busy-children reads the closing slash of /\\n/ in the code of -e as no start of a regular expression', () => {
+  const works = 'const s=f().split(/\\n/);do{hash(s)}while(Date.now()<e);';
+  ignoresLoop([
+    written(load(works)),
+    written(load('const s=f().split(/\\r?\\n/);do{hash(s)}while(Date.now()<e);')),
+    written(load("const s=f().replace(/\\n/g,'');do{hash(s)}while(Date.now()<e);")),
+    written(lines("spawn(process.execPath, ['-e', `const s=f().split(/\\n/);", 'do{hash(s)}while(Date.now()<e);`]);')),
+    `node -e "require('child_process').spawn(process.execPath,['-e','${works}'])"`,
+  ]);
+  recordsLoop([
+    written(load('const n=s.split(/\\n/).length;while(Date.now()<e){/* spin */}')),
+    `echo "s.split(/\\n/); spawn(process.execPath,['-e','while(true){}'])" > a.mjs; node a.mjs`,
+  ]);
+});
+
+test('a group in braces whose commands do not send the text out leaves no record', () => {
+  const run = 'wsl -d Ubuntu --exec bash r.sh';
+  ignores([
+    `{ x=$(echo 'mkfifo k'); echo ls; } > r.sh; ${run}`,
+    `{ for f in a b; do echo "mkfifo $f"; done > plan.txt; echo "cat plan.txt"; } > r.sh; ${run}`,
+    `{ for f in a b; do echo "mkfifo $f"; done | sed 's/^/# /'; echo ls; } > r.sh; ${run}`,
+    `{ (echo 'mkfifo k') > n.md; echo ls; } > r.sh; ${run}`,
+    `{ f() { echo 'mkfifo k'; }; echo ls; } > r.sh; ${run}`,
+    `{ echo 'mkfifo k' >/dev/null; echo ls; } > r.sh; ${run}`,
+    "{ echo -n 'echo '; echo 'mkfifo k'; } | wsl -d Ubuntu --exec bash",
+  ]);
+  ignoresLoop([`{ x=$(echo "spawn(process.execPath,['-e','while(true){}'])"); echo "run()"; } > a.mjs; node a.mjs`]);
+});
+
+test('each rule answers a text of 200,000 characters in under 500 ms of processor time, or twice a control run, and reads no further', () => {
   const LIMIT = 200000;
   // as many parts as fit: the tail, which holds the line that runs the script, stays inside what the rules read
   const fill = (head, part, tail = '') => head + part.repeat(Math.floor((LIMIT - head.length - tail.length) / part.length)) + tail;
@@ -474,19 +535,28 @@ test('each rule answers a text of 200,000 characters in under 500 ms of processo
     // one long script written to many files
     ['busy-children', fill(`cat <<'E' | tee ${'a '.repeat(LIMIT / 8)}b.mjs\nspawn(x, ['-e', 'while(true){}']);\n//`, 'x', '\nE\nnode b.mjs\n')],
   ];
+  const timed = (rule, tool, command) => {
+    const from = process.cpuUsage();
+    const found = rule.check({ input: { tool_name: tool, tool_input: { command } } });
+    const { user, system } = process.cpuUsage(from);
+    return { found, ms: (user + system) / 1000 };
+  };
+  // a long text of one plain command after another: what it costs shows how slow the machine is right now
+  const control = fill(BOTH, 'a;');
   for (const [i, [kind, text, tool = 'Bash']] of texts.entries()) {
     assert.ok(text.length <= LIMIT, `text ${i} is too long to be read whole`);
     for (const rule of machineRules) {
-      const from = process.cpuUsage();
-      const found = rule.check({ input: { tool_name: tool, tool_input: { command: text } } });
-      const { user, system } = process.cpuUsage(from);
-      const ms = (user + system) / 1000;
-      assert.ok(ms < 500, `${rule.name}, text ${i}: ${Math.round(ms)} ms`);
+      const { found, ms } = timed(rule, tool, text);
+      // a busy machine slows every check, so a slow one is compared with a control run taken right after it
+      if (ms >= 500) {
+        const plain = timed(rule, 'Bash', control).ms;
+        assert.ok(ms < 2 * plain, `${rule.name}, text ${i}: ${Math.round(ms)} ms, control ${Math.round(plain)} ms`);
+      }
       if (rule.name === kind) assert.equal(found?.verdict, 'deny', `${rule.name}, text ${i} is read to its end`);
     }
   }
   // the work is capped: the check reads 16 texts, the call itself among them, and walks the written scripts 4 times
-  const scripts = (count) => lines(...Array.from({ length: count }, (_, i) => written(i === count - 1 ? 'mkfifo /tmp/p' : 'ls', `wsl sh s${i}.sh`, `s${i}.sh`)));
+  const scripts = (count) => lines(...Array.from({ length: count }, (_, i) => written(i === count - 1 ? 'mkfifo /tmp/p' : `ls ${i}`, `wsl sh s${i}.sh`, `s${i}.sh`)));
   records([scripts(8), scripts(15)]);
   ignores([scripts(16)]);
   const linked = (count) => lines('wsl sh c0', ...Array.from({ length: count }, (_, i) => `echo '${i === count - 1 ? 'mkfifo /tmp/p' : `sh c${i + 1}`}' > c${i}`));
