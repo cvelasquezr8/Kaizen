@@ -7,10 +7,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { coreUpdate, coreStrip } from './install.mjs';
 import { layerFor } from './deps.mjs';
+import { behindLine } from '../../hooks/daily-start/behind.mjs';
 import { REPO, S, E, BAD, tmp, sha, read, write, json, fakeRoot, sharedRoot, profile, cli, stamp, snap, without, ownedFiles, SKILL, SETTINGS, settingsText, makeStep, registerCleanup } from './install-fixture.mjs';
 
 registerCleanup(after);
 const step = makeStep((url) => import(url));
+// A GIT_ variable of the caller would point the git this process runs at another repository.
+for (const k of Object.keys(process.env)) if (/^GIT_/i.test(k)) delete process.env[k];
 
 // ---- coreUpdate / coreStrip (pure) ----
 const CORE = 'KAIZEN_ROOT=placeholder\r\nline two\r\n';
@@ -425,13 +428,15 @@ test('uninstall removes only the hooks the manifest recorded and reports a backu
 });
 
 // ---- git variables of the caller ----
+// The environment with no GIT_ variable, and git in one folder under it.
+const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
+const git = (dir, ...args) => {
+  const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${tmp()}`, ...args], { encoding: 'utf8', env: clean });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+};
+
 test('GIT_ variables of the caller do not point the install at another repository, and GIT_CONFIG ones stay', () => {
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_/i.test(k)));
-  const git = (dir, ...args) => {
-    const r = spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', `core.hooksPath=${tmp()}`, ...args], { encoding: 'utf8', env: clean });
-    assert.equal(r.status, 0, r.stderr);
-    return r.stdout.trim();
-  };
   const repo = (dir, message) => { git(dir, 'init', '-q'); git(dir, 'commit', '-q', '--allow-empty', '-m', message); return git(dir, 'rev-parse', 'HEAD'); };
   const root = fakeRoot();
   const other = tmp();
@@ -448,6 +453,31 @@ test('GIT_ variables of the caller do not point the install at another repositor
     // Twelve characters: the configuration handed down through GIT_CONFIG_* still reached git.
     assert.equal(version, mine.slice(0, 12), dirName);
   }
+});
+
+// ---- a copy that is behind ----
+test('main moved with a shipped file since the install: --yes runs again, the manifest holds the commit of main and the start line says nothing of the copy', () => {
+  const root = fakeRoot();
+  const { home, target } = profile();
+  const save = () => { git(root, 'add', '-A'); git(root, 'commit', '-q', '-m', 'change'); return git(root, 'rev-parse', '--short', 'main'); };
+  const install = () => {
+    const r = cli(root, ['--target', target, '--no-tools', '--yes']);
+    assert.equal(r.code, 0, r.out + r.err);
+    return json(`${target}/kaizen/manifest.json`).version;
+  };
+  // A limit no loaded machine reaches: the line is also empty when git is too slow.
+  const behind = () => behindLine(root, { kaizenHome: `${target}/kaizen`, home, limitMs: 60000, failed: (why) => assert.fail(why) });
+  git(root, 'init', '-q', '-b', 'main');
+  const old = save();
+  assert.equal(install(), old);
+  write(`${root}/agents/worker.md`, `${read(`${root}/agents/worker.md`)}kaizen change\r\n`);
+  const main = save();
+  assert.match(behind(), /^Kaizen, installed copy is 1 commits behind main; /);
+  assert.equal(install(), main);
+  const hash = sha(fs.readFileSync(`${root}/agents/worker.md`));
+  assert.equal(sha(fs.readFileSync(`${target}/agents/worker.md`)), hash);
+  assert.equal(json(`${target}/kaizen/manifest.json`).files['agents/worker.md'], hash);
+  assert.equal(behind(), null);
 });
 
 // ---- a file where a folder is needed ----

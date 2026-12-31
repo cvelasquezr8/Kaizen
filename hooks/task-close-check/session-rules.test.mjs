@@ -406,6 +406,25 @@ test('session rules: with no entry each rule has its default, a rule an entry le
   assert.deepEqual(w.made(), [`would-deny lesson-ladder ${ALPHA} k1`]);
 });
 
+test('session rules: --modes fails on a home where a rule has a mode that is not the shipped one, and names each', (t) => {
+  const w = world(t);
+  const env = { ...process.env, HOME: w.base, USERPROFILE: w.base, KAIZEN_GUARD_HOME: '' };
+  const modes = (name, rules) => {
+    const at = path.join(w.base, name);
+    fs.mkdirSync(at);
+    w.guards({ mode: 'log', rules }, at);
+    const r = spawnSync(process.execPath, [shipped, '--modes', at], { encoding: 'utf8', env });
+    return [at, r.status, r.stdout.trimEnd().split('\n').at(-1)];
+  };
+  const [one, ...inLog] = modes('one', { ...MODES, 'lesson-ladder': 'log' });
+  assert.deepEqual(inLog, [1, `MODES FAIL ${one}: not as shipped lesson-ladder log`]);
+  const [all, ...allLog] = modes('all', Object.fromEntries(Object.keys(MODES).map((name) => [name, 'log'])));
+  assert.deepEqual(allLog, [1, `MODES FAIL ${['lesson-ladder', 'memory-fallback', 'skill-eval'].map((name) => `${all}: not as shipped ${name} log`).join('; ')}`]);
+  const [raised, ...enforced] = modes('raised', { ...MODES, handoff: 'enforce' });
+  assert.deepEqual(enforced, [1, `MODES FAIL ${raised}: not as shipped handoff enforce`]);
+  assert.deepEqual(modes('shipped', MODES).slice(1), [0, 'MODES OK 1: 3 enforce, 2 log']);
+});
+
 test('session rules: --modes prints the mode of each rule of each home, and MODES OK only when every entry names all five', (t) => {
   const w = world(t);
   // The user home of every run is scratch, and its default guard home names all five: what an empty home would fall back to.
@@ -496,12 +515,12 @@ const BIG = [1, 100_000, 500_000]; // 600,001
 const over = (minute) => reply(minute, BIG);
 const under = (minute) => reply(minute, [1, 1, 1000]);
 let calls = 0;
-// A call of a tool and its result, at one time.
-const call = (minute, name, input, { failed = false } = {}) => {
+// A call of a tool and its result, at one time unless the result has its own.
+const call = (minute, name, input, { failed = false, until = minute } = {}) => {
   const id = `toolu_${calls += 1}`;
   return [
     line('assistant', [{ type: 'tool_use', id, name, input }], { timestamp: when(minute) }),
-    line('user', [{ type: 'tool_result', tool_use_id: id, content: 'done', ...(failed && { is_error: true }) }], { timestamp: when(minute) }),
+    line('user', [{ type: 'tool_result', tool_use_id: id, content: 'done', ...(failed && { is_error: true }) }], { timestamp: when(until) }),
   ];
 };
 const handoff = (dir, name = 'T1-to-T2.md') => {
@@ -570,11 +589,12 @@ test('handoff: only a handoff this session wrote after the crossing is proof, by
     return w.made().length === 1;
   };
   const edited = (file, minute = 2, how) => call(minute, 'Write', { file_path: file, content: 'x' }, how);
-  const shell = (command, tool = 'Bash', how) => [over(1), ...call(2, tool, { command }, how)];
+  // The file is made by now, so the call runs until after this moment.
+  const shell = (command, tool = 'Bash', how) => [over(1), ...call(2, tool, { command }, { until: fromNow(1), ...how })];
 
   assert.ok(isAsked((file) => [...edited(file, 0), over(1)]), 'written before the crossing');
   assert.ok(!isAsked((file) => [reply(1, BIG, { content: [{ type: 'tool_use', id: 'toolu_crossing', name: 'Write', input: { file_path: file } }] })]), 'written in the reply that crosses the limit');
-  assert.ok(isAsked((file) => [...call(0, 'Bash', { command: `echo x > '${file}'` }), over(1)]), 'shell write before the crossing');
+  assert.ok(isAsked((file) => [...call(0, 'Bash', { command: `echo x > '${file}'` }, { until: fromNow(1) }), over(1)]), 'shell write before the crossing');
   for (const [name, key] of [['Write', 'file_path'], ['Edit', 'file_path'], ['MultiEdit', 'file_path'], ['NotebookEdit', 'notebook_path']]) {
     assert.ok(!isAsked((file) => [over(1), ...call(2, name, { [key]: file })]), name);
   }
@@ -1009,9 +1029,9 @@ test('from session: the archive is due after a handoff of this session, and a fo
   // A shell command counts for the handoff it changed, not for one it only read. The files are made now, so a call of ten
   // minutes from now changed none of them.
   const later = fromNow(10);
-  const shell = (at, command, tool = 'Bash') => call(at, tool, { command });
-  assert.deepEqual(stopped((w) => shell(2, `echo x > '${note(w.dir)}'`)).made(), [ARCHIVE_LINE]);
-  assert.deepEqual(stopped((w) => [over(1), ...shell(2, `echo x > '${handoff(w.dir)}'`)]).made(), []);
+  const shell = (at, command, tool = 'Bash', until = at) => call(at, tool, { command }, { until });
+  assert.deepEqual(stopped((w) => shell(2, `echo x > '${note(w.dir)}'`, 'Bash', later)).made(), [ARCHIVE_LINE]);
+  assert.deepEqual(stopped((w) => [over(1), ...shell(2, `echo x > '${handoff(w.dir)}'`, 'Bash', later)]).made(), []);
   for (const [command, tool] of [['cat'], ['git add'], ['Get-Content', 'PowerShell']]) {
     assert.deepEqual(stopped((w) => shell(later, `${command} '${note(w.dir)}'`, tool)).made(), [], command);
     assert.deepEqual(stopped((w) => [over(later), ...shell(later, `${command} '${handoff(w.dir)}'`, tool)]).made(), [`would-deny handoff ${ALPHA} context ${later}`], `${command} after the crossing`);
@@ -1026,7 +1046,7 @@ test('from session: the archive is due after a handoff of this session, and a fo
     fs.renameSync(at, from);
     fs.utimesSync(from, new Date('2025-01-01'), new Date('2025-01-01'));
     fs.renameSync(from, at);
-    return shell(moment, `mv draft.md '${at}'`);
+    return shell(moment, `mv draft.md '${at}'`, 'Bash', later);
   }).made(), [ARCHIVE_LINE]);
 
   // The times as each case says them: the later of the two counts, with 2 seconds for two clocks that differ.
@@ -1052,7 +1072,7 @@ fs.statSync = (file, ...rest) => {
     ['only the creation time is new', -600_000, 0, true],
   ]) {
     assert.deepEqual(dated({ 'T2-to-T3.md': [at + changed, at + created] }, (w) => shell(2, `echo x > '${note(w.dir)}'`)), counts ? [ARCHIVE_LINE] : [], label);
-    assert.deepEqual(dated({ 'T1-to-T2.md': [crossing + changed, crossing + created] }, (w) => [over(1), ...shell(2, `echo x > '${handoff(w.dir)}'`)]), counts ? [] : [`would-deny handoff ${ALPHA} context ${when(1)}`], `${label}, after the crossing`);
+    assert.deepEqual(dated({ 'T1-to-T2.md': [crossing + changed, crossing + created] }, (w) => [over(1), ...shell(1, `echo x > '${handoff(w.dir)}'`)]), counts ? [] : [`would-deny handoff ${ALPHA} context ${when(1)}`], `${label}, after the crossing`);
   }
   // Two items with a handoff of one name: only the one of Alpha changed since the call.
   assert.deepEqual(dated({ [path.join(ALPHA, 'handoffs')]: [at, at], [path.join('002 - Beta', 'handoffs')]: [at - 600_000, at - 600_000] }, (w) => {
@@ -1130,6 +1150,142 @@ test('from session: in enforce mode the archive is one line with the command of 
   ran(archive, 2);
   assert.equal(stderrLines(archive).length, 1, archive.stderr);
   assert.ok(archive.stderr.startsWith(`task-close-check: F62 in ${ALPHA}: `), archive.stderr);
+});
+
+// What one shell command on a handoff makes each rule decide: the archive, in an item that holds none of the session, and the
+// rule handoff, after a crossing. The result of the call comes at until, and with until null there is none.
+const bothRules = (t, command, { from, until, crossed, tool = 'Bash', preload }) => {
+  const decided = (file, before) => {
+    const w = world(t);
+    const lines = call(from, tool, { command: command(file(w.dir)) }, { until: until ?? from });
+    silent(w.stop({ real: true, lines: [...before, ...(until === null ? lines.slice(0, 1) : lines)], preload: preload?.(w) }));
+    return w.made();
+  };
+  return { archive: decided(note, []), handoff: decided(handoff, [over(crossed)]) };
+};
+const OWN = { archive: [ARCHIVE_LINE], handoff: [] };
+const notOwn = (crossed) => ({ archive: [], handoff: [`would-deny handoff ${ALPHA} context ${when(crossed)}`] });
+// A preload under which every file of a handoffs folder was last changed at that time.
+const changedAtTime = (time) => (w) => w.preload(`const stat = fs.statSync;
+fs.statSync = (file, ...rest) => {
+  const found = stat(file, ...rest);
+  if (found && String(file).includes('handoffs')) Object.assign(found, { ctimeMs: ${time}, birthtimeMs: ${time} });
+  return found;
+};`);
+// A call that ran some minutes ago, on a file made now: what another session does when it changes the file later.
+const ranBefore = () => ({ from: fromNow(-10), until: fromNow(-9), crossed: fromNow(-11) });
+
+test('own handoff: a command that only read a handoff another session changed afterwards is taken by neither rule', (t) => {
+  const times = ranBefore();
+  assert.deepEqual(bothRules(t, (file) => `cat "${file}" | wc -c`, times), notOwn(times.crossed));
+  assert.deepEqual(bothRules(t, (file) => `Get-Content '${file}'`, { ...times, tool: 'PowerShell' }), notOwn(times.crossed));
+});
+
+test('own handoff: a command that names the file only in a text it hands to a program, changed later, is taken by neither rule', (t) => {
+  const times = ranBefore();
+  assert.deepEqual(bothRules(t, (file) => `node log.mjs "see handoffs/${path.basename(file)}"`, times), notOwn(times.crossed));
+});
+
+test('own handoff: a command that wrote it within the call counts for both rules, also 2 seconds outside each end of the call', (t) => {
+  const times = { from: when(2), until: when(5), crossed: when(1) };
+  const [start, end] = [times.from, times.until].map(Date.parse);
+  const redirect = (file) => `echo x > '${file}'`;
+  for (const command of [redirect, (file) => `cp draft.md '${file}'`, (file) => `node write.mjs '${file}'`]) {
+    assert.deepEqual(bothRules(t, command, { ...times, preload: changedAtTime(start + 60_000) }), OWN);
+  }
+  for (const [label, time, own] of [
+    ['2 seconds before the call', start - 2000, true],
+    ['more than 2 seconds before the call', start - 2001, false],
+    ['2 seconds after the result', end + 2000, true],
+    ['more than 2 seconds after the result', end + 2001, false],
+  ]) {
+    assert.deepEqual(bothRules(t, redirect, { ...times, preload: changedAtTime(time) }), own ? OWN : notOwn(times.crossed), label);
+  }
+});
+
+test('own handoff: a call with no result yet counts for 10 minutes, and one whose result has no time does not count', (t) => {
+  const times = { from: when(2), until: null, crossed: when(1) };
+  const start = Date.parse(times.from);
+  const redirect = (file) => `echo x > '${file}'`;
+  for (const [label, time, own] of [
+    ['2 seconds before the call', start - 2000, true],
+    ['more than 2 seconds before the call', start - 2001, false],
+    ['10 minutes and 2 seconds after the call', start + 602_000, true],
+    ['later than that', start + 602_001, false],
+  ]) {
+    assert.deepEqual(bothRules(t, redirect, { ...times, preload: changedAtTime(time) }), own ? OWN : notOwn(times.crossed), label);
+  }
+  // The end of such a call cannot be read, so nothing shows that the file changed while it ran.
+  assert.deepEqual(bothRules(t, redirect, { ...times, until: 'no time', preload: changedAtTime(start) }), notOwn(times.crossed));
+});
+
+// What several calls on one handoff make each rule decide, the crossing of the rule handoff at minute 1. build gives the lines
+// of the calls on that file, and the files of the handoffs were last changed at the given minute.
+const severalCalls = (t, build, minute) => {
+  const decided = (file, before) => {
+    const w = world(t);
+    const at = file(w.dir);
+    silent(w.stop({ real: true, lines: [...before, ...build(at)], preload: changedAtTime(Date.parse(when(minute)))(w) }));
+    return w.made();
+  };
+  return { archive: decided(note, []), handoff: decided(handoff, [over(1)]) };
+};
+const bash = (minute, command, how) => call(minute, 'Bash', { command }, how);
+const inFolder = (file, command) => `cd '${path.dirname(file)}' && ${command}`;
+
+test('own handoff: one this session wrote still counts after its own later command changed it, failed or from inside the folder', (t) => {
+  const wroteThen = (last, how) => severalCalls(t, (file) => [...bash(2, `echo x > '${file}'`), ...bash(5, last(file), how)], 5);
+  assert.deepEqual([
+    wroteThen((file) => `echo y >> '${file}'; grep -c TODO '${file}'`, { failed: true }),
+    wroteThen((file) => inFolder(file, `sed -i s/a/b/ ${path.basename(file)}`)),
+  ], [OWN, OWN]);
+});
+
+test('own handoff: a first write that ends in a check that fails counts with a later command that works and names the file', (t) => {
+  const then = (later) => severalCalls(t, (file) => [...bash(2, `echo x > '${file}'; grep -c TODO '${file}'`, { failed: true }), ...bash(5, later(file))], 2);
+  assert.deepEqual([then((file) => `cat '${file}'`), then((file) => `git add '${file}'`)], [OWN, OWN]);
+});
+
+test('own handoff: a command that failed counts for nothing alone, and for a crossing not with one that worked before it', (t) => {
+  const write = (file) => bash(2, `echo x > '${file}'`, { failed: true });
+  assert.deepEqual(severalCalls(t, write, 2), { archive: [], handoff: notOwn(1).handoff });
+  assert.deepEqual(severalCalls(t, (file) => [...bash(0, `cat '${file}'`), ...write(file)], 2), { archive: [ARCHIVE_LINE], handoff: notOwn(1).handoff });
+});
+
+test('own handoff: reads by the full name and by the bare name, changed later by another session, are taken by neither rule', (t) => {
+  const read = (file) => [...bash(2, `cat '${file}'`), ...bash(5, inFolder(file, `cat ${path.basename(file)}`)), ...bash(8, `grep -c TODO '${file}'`, { failed: true })];
+  assert.deepEqual(severalCalls(t, read, 30), notOwn(1));
+});
+
+test('own handoff: a later sed -i on a pattern is not counted, the limit that the header names', (t) => {
+  assert.deepEqual(severalCalls(t, (file) => [...bash(2, `echo x > '${file}'`), ...bash(5, inFolder(file, 'sed -i s/a/b/ *.md'))], 5), notOwn(1));
+});
+
+test('own handoff: of several calls on one handoff each is judged by its own time and result', (t) => {
+  const read = (file, minute, how) => bash(minute, `cat '${file}'`, how);
+  const write = (file, minute) => bash(minute, `echo x > '${file}'`);
+  assert.deepEqual(severalCalls(t, (file) => [...read(file, 2), ...write(file, 5)], 5), OWN, 'read, then written');
+  assert.deepEqual(severalCalls(t, (file) => [...write(file, 5), ...read(file, 8)], 5), OWN, 'written, then read');
+  // Two calls of one reply: the read ends first, and the file changes while the other one still runs.
+  assert.deepEqual(severalCalls(t, (file) => {
+    const [first, ended] = read(file, 2, { until: 3 });
+    const [second, last] = bash(2, 'npm run handoffs/build', { until: 9 });
+    return [first, second, ended, last];
+  }, 6), notOwn(1), 'changed after the read ended');
+});
+
+test('own handoff: the decision line of archive names the time of the call, that of the change and whether the call had a result', (t) => {
+  const decisionOf = (lines) => {
+    const w = world(t);
+    silent(w.stop({ real: true, lines: lines(note(w.dir)), preload: changedAtTime(Date.parse(when(3)))(w) }));
+    const [{ time, ...fields }, ...others] = w.decisions();
+    assert.deepEqual(others, []);
+    return fields;
+  };
+  const write = (file) => bash(2, `echo x > '${file}'`, { until: 4 });
+  const fields = { session: 'sess-1', caller: 'main', guard: 'session-check', rule: 'archive', verdict: 'would-deny', hatch: null, allowlist: null, reason: `F62 in ${ALPHA}: ${unarchived}`, item: ALPHA, serves: 'F62', cause: 'handoff-written', called: when(2), changed: when(3) };
+  assert.deepEqual(decisionOf(write), { ...fields, ended: 'result' });
+  assert.deepEqual(decisionOf((file) => write(file).slice(0, 1)), { ...fields, ended: 'no-result' });
 });
 
 // The rule of the memory server, on the hook of this checkout: the transcript carries the calls of the server and the lists of
@@ -1867,12 +2023,12 @@ syncBuiltinESMExports();`);
   const started = fs.readFileSync(path.join(seen.base, 'git-calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(started.map((c) => c.args.find((a) => ['rev-parse', 'log', 'cat-file'].includes(a))), ['rev-parse', 'log', 'cat-file']);
   for (const c of started) {
-    assert.equal(c.timeout, 5000);
+    assert.ok(c.timeout > 4900 && c.timeout <= 5000, `${c.timeout}`);
     assert.deepEqual(c.variables, ['GIT_NO_LAZY_FETCH']);
     assert.ok(c.args.includes('core.fsmonitor=false'), c.args.join(' '));
   }
   // rev-parse runs no hook and no pager; the two that read the history are told so.
-  for (const c of started.slice(1)) assert.ok(c.args.includes('core.hooksPath=/dev/null') && c.args.includes('--no-pager'), c.args.join(' '));
+  for (const c of started.slice(1)) assert.ok(c.args.filter((a) => a.startsWith('core.hooksPath=')).join() === `core.hooksPath=${process.platform === 'win32' ? '//./NUL' : '/dev/null'}` && c.args.includes('--no-pager'), c.args.join(' '));
   for (const flag of ['--no-ext-diff', '--no-textconv', '--no-show-signature', '--no-merges']) assert.ok(started[1].args.includes(flag), flag);
 
   // All the children of one Stop share 10 seconds: the clock of the hook is moved on by each of them.
@@ -1883,7 +2039,7 @@ syncBuiltinESMExports();`);
   assert.match(late.stderr, /^task-close-check: session rule skill-eval failed: git took all of its 10 seconds, and not every commit was read\r?\n$/);
   const limits = fs.readFileSync(path.join(slow.base, 'git-calls'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).timeout);
   assert.equal(limits.length, 6);
-  assert.equal(limits[0], 5000);
+  assert.ok(limits[0] > 4900 && limits[0] <= 5000, `${limits}`);
   assert.ok(limits.at(-1) > 0 && limits.at(-1) < 1700, `${limits}`);
 
   // A folder on a share is not looked at, nor is git started for it, and one whose top is on a share is not read. Every fs

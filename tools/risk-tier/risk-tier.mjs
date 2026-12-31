@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sensitiveKind } from '../../hooks/lib/path-policy.mjs';
+import { SAFE } from '../../hooks/lib/safe-git.mjs';
 
 // The two high-risk patterns of the review: one tests a changed path, the other an added diff line.
 export const HIGH_PATH_PATTERN = /(auth|login|billing|payment|invoice|migrat|\.github\/workflows|\.gitlab-ci|secret|credential|\.pem\b|\.key\b|\.env|\.npmrc|\.netrc|id_rsa|id_ed25519|id_ecdsa|\.pfx|\.p12|\.ssh\/|hooks\/|\.claude\/|settings[^/|]*\.json)/i;
@@ -42,7 +43,7 @@ function runGit(repo, args, { env = {}, input, plain = false } = {}) {
   // Names are matched without case: the Windows environment is case-insensitive, so `git_literal_pathspecs` counts too.
   const base = {};
   for (const [key, value] of Object.entries(process.env)) if (!STRIPPED_ENV.includes(key.toUpperCase())) base[key] = value;
-  const r = spawnSync('git', [...(plain ? [] : ['-c', 'core.quotepath=false']), '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.context=3', '-c', 'diff.interHunkContext=0', ...args], {
+  const r = spawnSync('git', [...SAFE, ...(plain ? [] : ['-c', 'core.quotepath=false']), '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.context=3', '-c', 'diff.interHunkContext=0', ...args], {
     cwd: repo,
     input,
     // Replace refs would let a repository show another commit than the one named, so they are never read.
@@ -157,7 +158,8 @@ function highLineHits(patch) {
   return hits;
 }
 
-const DIFF_ARGS = ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3'];
+// A submodule is told by its two commits: to show its files git would start a diff inside it, with what its repository configures.
+const DIFF_ARGS = ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/', '--unified=3'];
 
 export function computeTier({ repo, base, head, raise } = {}) {
   if (!repo || !base) throw new TierError(USAGE, 2);

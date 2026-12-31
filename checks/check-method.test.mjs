@@ -203,9 +203,9 @@ const addLine = (dir, file, text) => fs.appendFileSync(`${dir}/${file}`, `${text
 
 test('plan score: a method file that makes a score the approval gate fails', () => {
   for (const s of ['Approve only at 90/100 or more.', 'Approve the plan when the rubric gives 90/100 or more.', 'The plan judge threshold is 90/100.', 'Approve at 85/100.']) {
-    const r = run(root((d) => addLine(d, 'method/planning.md', s)));
+    const r = run(root((d) => addLine(d, 'method/judges.md', s)));
     assert.equal(r.code, 1, `${s}\n${r.out}`);
-    assert.match(r.out, new RegExp(`^FAIL method/planning\\.md \\| ${esc(SCORE_GATE)}`, 'm'), s);
+    assert.match(r.out, new RegExp(`^FAIL method/judges\\.md \\| ${esc(SCORE_GATE)}`, 'm'), s);
     assert.equal((r.out.match(/^FAIL /gm) || []).length, 1, r.out);
   }
 });

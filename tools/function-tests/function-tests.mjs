@@ -18,8 +18,10 @@ const REPO = path.resolve(HERE, '..', '..');
 const WIN = process.platform === 'win32';
 const USAGE = 'usage: node tools/function-tests/function-tests.mjs --set <name> | --wave <n> | --function <id>';
 const KINDS = ['due', 'quiet', 'skipped'];
-const CASE_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME', 'KAIZEN_RAMQUEUE_OWNER_PID', 'KAIZEN_WATCHDOG_STALL', 'KAIZEN_WATCHDOG_EVERY', 'KAIZEN_WATCHDOG_WAIT'];
+const CASE_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME', 'KAIZEN_RAMQUEUE_OWNER_PID', 'KAIZEN_WATCHDOG_STALL', 'KAIZEN_WATCHDOG_EVERY', 'KAIZEN_WATCHDOG_WAIT', 'KAIZEN_MEMCHECK_FAKE_FREE_GB', 'KAIZEN_MEMCHECK_EARLY_STOP_MS'];
 const PATH_VARS = ['KAIZEN_ITEMS_ROOT', 'KAIZEN_ROOT', 'KAIZEN_RAMQUEUE_USER_HOME'];
+// What the memory queue takes of each: a value of another shape it would pass over, or read as a word of its own.
+const NUMBER_VARS = { KAIZEN_MEMCHECK_FAKE_FREE_GB: /^\d+(\.\d+)?$/, KAIZEN_MEMCHECK_EARLY_STOP_MS: /^\d+$/ };
 const INPUT_PATHS = ['cwd', 'transcript_path', 'agent_transcript_path'];
 const EXIT_2_IS_NO_DENY = ['PostToolUse', 'PostToolUseFailure', 'SessionEnd', 'InstructionsLoaded']; // events where exit 2 blocks nothing
 // Variables of the caller that nothing a case starts gets: those of the tools listed, those whose name says it holds a
@@ -244,6 +246,7 @@ function refusal(cfg, s, event, vars, input) {
   for (const [name, value] of Object.entries(vars)) {
     if (!CASE_VARS.includes(name)) return `a case may not set ${name}`;
     if (PATH_VARS.includes(name) && !inside(s.root, String(value))) return `${name} points outside the scratch folder`;
+    if (Object.hasOwn(NUMBER_VARS, name) && !NUMBER_VARS[name].test(String(value))) return `${name} is not a plain number`;
   }
   if (input?.hook_event_name !== undefined && input.hook_event_name !== event) return `the input's hook_event_name is ${input.hook_event_name}, but the case's event is ${event}`;
   // A hook may join the session id to a path.
@@ -257,11 +260,12 @@ function refusal(cfg, s, event, vars, input) {
   return undefined;
 }
 
-// Lets a case make its files, and returns the variables it sets, in a copy: each is read once, so what is checked is what is
-// passed on.
-async function prepared(cfg, entry, s, left) {
+// Lets a case make its files, and returns the variables it sets, in a copy: each is read and made a text once, so what is
+// checked is what is passed on.
+async function prepared(cfg, entry, s, kind, left) {
   await inTime(cfg, left, 'files', () => entry.files?.(s));
-  return { ...(await inTime(cfg, left, 'env', () => entry.env?.(s))) };
+  const vars = Object.entries((await inTime(cfg, left, 'env', () => entry.env?.(s, kind))) ?? {});
+  return Object.fromEntries(vars.map(([name, value]) => [name, value === undefined ? value : String(value)]));
 }
 
 const logs = (s) => ({
@@ -299,7 +303,8 @@ async function judged(cfg, left, s, entry, kind, seen, without, decided) {
   if (kind === 'skipped') return proven ? `the proof is there without ${without}` : null;
   if (proven !== (kind === 'due')) return `${proven ? 'the proof is there' : 'no proof'} (decision ${got})`;
   const want = kind === 'quiet' ? entry.expect?.quiet ?? 'allow' : entry.expect?.due;
-  const off = want && got !== want ? `decision ${got}, expected ${want}` : null;
+  // A list stands for any one of its decisions.
+  const off = want && ![want].flat().includes(got) ? `decision ${got}, expected ${[want].flat().join(' or ')}` : null;
   if (!named) return off;
   if (!rest) return withHeld(off, `${named} left no line`);
   return withHeld(off, (await found(rest)) ? `the proof stays without ${named}` : null);
@@ -308,8 +313,9 @@ async function judged(cfg, left, s, entry, kind, seen, without, decided) {
 // One case of a hook function: null when it passes, else why it failed.
 async function hookCase(cfg, entry, kind) {
   const { result, held } = await inScratch(cfg, async (s, env, left) => {
-    const vars = await prepared(cfg, entry, s, left);
-    const input = await inTime(cfg, left, 'input', () => entry.input(kind === 'skipped' ? 'due' : kind, s));
+    const given = kind === 'skipped' ? 'due' : kind; // what the callbacks are told: the skipped case runs the due one
+    const vars = await prepared(cfg, entry, s, given, left);
+    const input = await inTime(cfg, left, 'input', () => entry.input(given, s));
     const why = refusal(cfg, s, entry.event, vars, input);
     if (why) throw new Refused(why);
     let hooks = wired(cfg, entry.event, entry.event === 'SubagentStop' ? input.agent_type : input?.tool_name ?? entry.tool);
@@ -364,8 +370,9 @@ function argumentRefusal(s, args) {
 // The skipped case is the due one with one rule left out; the command then has nothing to say, and ends as when quiet.
 async function commandCase(cfg, entry, kind) {
   const { result, held } = await inScratch(cfg, async (s, env, left) => {
-    const vars = await prepared(cfg, entry, s, left);
-    const args = await inTime(cfg, left, 'args', () => entry.args?.(kind === 'skipped' ? 'due' : kind, s));
+    const given = kind === 'skipped' ? 'due' : kind;
+    const vars = await prepared(cfg, entry, s, given, left);
+    const args = await inTime(cfg, left, 'args', () => entry.args?.(given, s));
     const why = refusal(cfg, s, undefined, vars) ?? argumentRefusal(s, args);
     if (why) throw new Refused(why);
     const skip = kind === 'skipped' ? { KAIZEN_TEST_SKIP_RULE: entry.skips } : {};

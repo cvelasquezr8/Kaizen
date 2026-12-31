@@ -25,6 +25,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findColumns, plain } from '../lib/board-rows.mjs';
 import { hookRules, logDecision, withState } from '../lib/guard-core.mjs';
+import { SAFE_ENV } from '../lib/safe-git.mjs';
 import { gitArgs, parse } from '../lib/shell-parse.mjs';
 import {
   auditFiles, contradicts, deliveredIn, errorText, isLensReport, isLinked, kindReports, legacyReports, lensReports, mustRead, readFindings,
@@ -217,7 +218,7 @@ function runTier(folder, { base, commit, raise }, limit) {
   const script = fileURLToPath(new URL('../../tools/risk-tier/risk-tier.mjs', import.meta.url));
   const args = [script, '--repo', folder, '--base', base, '--head', commit, ...(raise ? ['--raise', 'high'] : [])];
   // It never fetches a missing commit from a remote, and never waits for a password.
-  const env = { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' };
+  const env = { ...process.env, ...SAFE_ENV, GIT_TERMINAL_PROMPT: '0' };
   const run = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: limit, maxBuffer: 1 << 24, env });
   if (run.error?.code === 'ETIMEDOUT') return { why: NO_TIME };
   if (run.status !== 0) {

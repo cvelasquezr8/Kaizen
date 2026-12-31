@@ -8,6 +8,7 @@ import path from 'node:path';
 import test, { after } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readResult, schedule, stateDir } from '../../checks/schedule.mjs';
+import { renderWeek } from '../metrics/week.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..', '..');
@@ -53,7 +54,7 @@ const node = (w, args, { env, nodeArgs = [] } = {}) => spawnSync(process.execPat
 const week = (w, extra = [], options) => node(w, [METRICS, 'week', '--out', w.out, '--root', w.root, ...extra], options);
 const audit = (w, extra = [], options) => node(w, [AUDIT, 'sample', '--items-root', w.root, '--since', 'auto', '--seed', '5', ...extra], options);
 // Calls a function of the module in a child process: only for what the real command cannot be made to do.
-const call = (w, code) => node(w, ['--input-type=module', '-e', `import { audit, weekly } from ${JSON.stringify(RESULTS)};\n${code}`]);
+const call = (w, code, options) => node(w, ['--input-type=module', '-e', `import { audit, weekly } from ${JSON.stringify(RESULTS)};\n${code}`], options);
 // Makes one fs call fail when the module under test is the one that asks, for the paths that end with `ends`.
 const breakFs = (name, ends) => ['--import', `data:text/javascript,${encodeURIComponent(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
 const real = fs.${name};
@@ -225,6 +226,357 @@ test('a weekly run with a window of its own writes no result and no general repo
   assert.equal(usage.status, 1, usage.stderr);
   nothingLeft(w);
   assert.deepEqual(outFiles(w, 'GENERAL-REPORT-'), []);
+});
+
+// ---- a week that already has its reports ----
+
+const FIRST = '2026-12-07T15:00:00-05:00';
+const LATER = '2026-12-09T09:00:00-05:00';
+const WEEK = dated('2026-12-07');
+const DATA = 'WEEKLY-REPORT-2026-12-07.json';
+const SNAPSHOT = `${WEEK.general}.snapshot.json`;
+// A world with the projects folder of the default Claude home: without it the weekly report lists a missing source.
+function fullWorld() {
+  const w = world();
+  fs.mkdirSync(path.join(w.home, '.claude', 'projects'), { recursive: true });
+  return w;
+}
+const weeklyAt = (w, now, args, options) => call(w, `process.exitCode = await weekly(${JSON.stringify(args)}, { now: new Date(${JSON.stringify(now)}) });`, options);
+const runAt = (w, now, extra = [], options) => weeklyAt(w, now, ['--out', w.out, '--root', w.root, ...extra], options);
+const inOut = (w, name) => path.join(w.out, name);
+const lines = (w, verb, ...names) => names.map((n) => `${verb} ${inOut(w, n)}\n`).join('');
+const bothWritten = (w) => lines(w, 'wrote', WEEK.weekly, DATA, WEEK.general);
+const onlyGeneral = (w) => lines(w, 'exists', WEEK.weekly) + lines(w, 'wrote', WEEK.general);
+const stored = (w, id) => fs.readFileSync(path.join(stateDir(w.home), `${id}.json`), 'utf8');
+const change = (w, name, edit) => {
+  const data = JSON.parse(fs.readFileSync(inOut(w, name), 'utf8'));
+  edit(data);
+  fs.writeFileSync(inOut(w, name), JSON.stringify(data));
+};
+// The data and the .md that goes with it, so that only the data tells that the report is not the one of the week.
+const changeBoth = (w, edit) => {
+  change(w, DATA, edit);
+  fs.writeFileSync(inOut(w, WEEK.weekly), renderWeek(weeklyData(w)));
+};
+// Every file of the out folder with its bytes and its time, set back first so a new write cannot keep it.
+function untouched(w) {
+  const old = new Date('2026-01-01T00:00:00Z');
+  for (const name of fs.readdirSync(w.out)) fs.utimesSync(inOut(w, name), old, old);
+  const look = () => fs.readdirSync(w.out).sort().map((name) => [name, fs.statSync(inOut(w, name)).mtimeMs, fs.readFileSync(inOut(w, name), 'base64')]);
+  const before = look();
+  return () => assert.deepEqual(look(), before);
+}
+// The command itself, twice: the second run has to find the reports of the first one.
+function twice() {
+  const w = fullWorld();
+  const first = week(w);
+  assert.equal(first.status, 0, first.stderr);
+  const names = dated(outFiles(w, 'WEEKLY-REPORT-')[0].slice('WEEKLY-REPORT-'.length, -'.md'.length));
+  const results = [stored(w, 'F13'), stored(w, 'F14')];
+  const same = untouched(w);
+  const second = week(w);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(second.stderr, '');
+  same();
+  return { w, names, results, said: second.stdout };
+}
+
+test('F13 quiet: a second scheduled weekly run leaves the report of the week untouched and says it exists', () => {
+  const { w, names, results, said: out } = twice();
+  assert.ok(out.startsWith(lines(w, 'exists', names.weekly)), out);
+  assert.equal(stored(w, 'F13'), results[0]);
+  assert.equal(result(w, 'F13').at, weeklyData(w).generatedAt);
+});
+
+test('F14 quiet: a second scheduled weekly run leaves the general report of the week untouched and says it exists', () => {
+  const { w, names, results, said: out } = twice();
+  assert.equal(out, lines(w, 'exists', names.weekly, names.general));
+  assert.equal(stored(w, 'F14'), results[1]);
+});
+
+test('a quiet run on a later day dates both results to the report, so a late week stays late', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  fs.rmSync(path.join(stateDir(w.home), 'F13.json'));
+  const same = untouched(w);
+  const r = runAt(w, LATER);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, lines(w, 'exists', WEEK.weekly, WEEK.general));
+  same();
+  const at = Date.parse(FIRST);
+  assert.deepEqual(said(w, 'F13'), ['ok', `wrote ${WEEK.weekly}`, [], inOut(w, WEEK.weekly)]);
+  assert.deepEqual(said(w, 'F14'), ['ok', `wrote ${WEEK.general}`, [], inOut(w, WEEK.general)]);
+  for (const id of ['F13', 'F14']) assert.equal(result(w, id).at, new Date(at).toISOString(), id);
+  assert.equal(statusOf(w, 'F13', at + 8 * DAY), 'OK');
+  assert.equal(statusOf(w, 'F13', at + 8 * DAY + 60000), 'LATE');
+});
+
+test('a quiet run reads the week from the config of --config', () => {
+  const w = fullWorld();
+  const config = JSON.parse(fs.readFileSync(path.join(REPO, 'tools', 'metrics', 'config.json'), 'utf8'));
+  // A week that starts on Wednesday: both moments are in the week that follows the one that ended on 2026-12-02.
+  config.weekly = { ...config.weekly, weekStartDay: 3 };
+  const extra = ['--config', put(path.join(w.dir, 'config.json'), JSON.stringify(config))];
+  assert.equal(runAt(w, FIRST, extra).status, 0);
+  const r = runAt(w, LATER, extra);
+  const names = dated('2026-12-02');
+  assert.equal(r.stdout, lines(w, 'exists', names.weekly, names.general), r.stderr);
+});
+
+test('a quiet run keeps the ok of a general report that was made later than the weekly one', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  fs.rmSync(inOut(w, WEEK.general));
+  assert.equal(runAt(w, '2026-12-08T09:00:00-05:00').status, 0);
+  const before = stored(w, 'F14');
+  const r = runAt(w, LATER);
+  assert.equal(r.stdout, lines(w, 'exists', WEEK.weekly, WEEK.general), r.stderr);
+  assert.equal(stored(w, 'F14'), before);
+});
+
+test('a quiet run writes the general report again when its result is not an ok of that file', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  for (const earlier of [{ status: 'failed', artifact: null }, { status: 'failed', artifact: inOut(w, WEEK.general) }, { status: 'ok', artifact: inOut(w, 'other.md') }]) {
+    put(path.join(stateDir(w.home), 'F14.json'), JSON.stringify({ ...result(w, 'F14'), at: new Date(FIRST).toISOString(), ...earlier }));
+    const r = runAt(w, LATER);
+    assert.equal(r.stdout, onlyGeneral(w), r.stderr);
+    assert.deepEqual(said(w, 'F14'), ['ok', `wrote ${WEEK.general}`, [], inOut(w, WEEK.general)]);
+    assert.equal(result(w, 'F14').at, new Date(LATER).toISOString());
+  }
+});
+
+for (const [what, spoil, extra = () => []] of [
+  ['was written before its week was over', (w) => change(w, DATA, (d) => { d.generatedAt = '2026-12-07T19:59:59.999Z'; })],
+  ['is dated in the future', (w) => change(w, DATA, (d) => { d.generatedAt = '2026-12-10T00:00:00.000Z'; })],
+  ['has no moment it was made', (w) => change(w, DATA, (d) => { delete d.generatedAt; })],
+  ['starts another window', (w) => changeBoth(w, (d) => { d.from = '2026-11-29T20:00:00.000Z'; })],
+  ['ends another window', (w) => changeBoth(w, (d) => { d.to = '2026-12-06T20:00:00.000Z'; })],
+  ['is not JSON', (w) => fs.writeFileSync(inOut(w, DATA), '{')],
+  ['has no sources', (w) => change(w, DATA, (d) => { delete d.sources; })],
+  ['has no .md beside it', (w) => fs.rmSync(inOut(w, WEEK.weekly))],
+  ['has an empty .md beside it', (w) => fs.writeFileSync(inOut(w, WEEK.weekly), '')],
+  ['was made with another items root', (w) => fs.cpSync(w.root, `${w.root}-2`, { recursive: true }), (w) => ['--root', `${w.root}-2`]],
+  ['was made without an option of this run', () => {}, (w) => ['--notes', put(path.join(w.dir, 'notes.txt'), 'n\n')]],
+  ['has an .md with other text than its data gives', (w) => fs.appendFileSync(inOut(w, WEEK.weekly), 'more\n')],
+  ['has the moment it was made in a list', (w) => change(w, DATA, (d) => { d.generatedAt = [d.generatedAt]; })],
+  ['has its missing sources in no list', (w) => change(w, DATA, (d) => { d.sources.missing = { length: 0 }; })],
+]) {
+  test(`a weekly report of the week that ${what} does not keep the run quiet`, () => {
+    const w = fullWorld();
+    assert.equal(runAt(w, FIRST).status, 0);
+    spoil(w);
+    const r = runAt(w, LATER, extra(w));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, bothWritten(w));
+    assert.equal(weeklyData(w).generatedAt, new Date(LATER).toISOString());
+    for (const id of ['F13', 'F14']) assert.equal(result(w, id).at, new Date(LATER).toISOString(), id);
+  });
+}
+
+test('a weekly report made with a source missing does not keep the run quiet', () => {
+  const w = world();
+  assert.equal(runAt(w, FIRST).status, 0);
+  assert.deepEqual(weeklyData(w).sources.missing, [path.join(w.home, '.claude')]);
+  const r = runAt(w, LATER);
+  assert.equal(r.stdout, bothWritten(w), r.stderr);
+  assert.equal(result(w, 'F13').at, new Date(LATER).toISOString());
+});
+
+test('a run with no items root ends as before, also when the week has its reports', () => {
+  const w = fullWorld();
+  const run = (env) => node(w, [METRICS, 'week', '--out', w.out], { env });
+  assert.equal(run({ KAIZEN_ITEMS_ROOT: w.root }).status, 0);
+  assert.match(run({ KAIZEN_ITEMS_ROOT: w.root }).stdout, /^exists /);
+  const r = run({});
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /^usage: .+ \[--again\]$/m);
+  assert.deepEqual(said(w, 'F13'), failed('the weekly report ended with exit 1'));
+});
+
+// The general report over the same file and items, as of and split at other moments, with a snapshot that agrees with it.
+function byHand(w, asOf, split) {
+  const r = node(w, [FACTORY, '--root', w.root, '--item', '100 - Alpha', '--item', '101 - Beta', '--as-of', asOf, '--split', split, '--out', inOut(w, WEEK.general)]);
+  assert.equal(r.status, 0, r.stderr);
+}
+
+for (const [what, spoil] of [
+  ['is not there', (w) => fs.rmSync(inOut(w, WEEK.general))],
+  ['is empty', (w) => fs.writeFileSync(inOut(w, WEEK.general), '')],
+  ['has no snapshot', (w) => fs.rmSync(inOut(w, SNAPSHOT))],
+  ['has a snapshot that is not JSON', (w) => fs.writeFileSync(inOut(w, SNAPSHOT), '{')],
+  ['is of another split', (w) => change(w, SNAPSHOT, (s) => { s.split = '2026-12-01T20:00:00.000Z'; })],
+  ['is as of another moment', (w) => change(w, SNAPSHOT, (s) => { s.asOf = '2026-12-06T20:00:00.000Z'; })],
+  ['is of other items', (w) => put(path.join(w.root, '104 - New', 'STATUS.md'), board([]))],
+  ['was made by hand for another split', (w) => byHand(w, '2026-12-07T20:00:00.000Z', '2026-12-01T20:00:00.000Z')],
+  ['was made by hand as of another moment', (w) => byHand(w, '2026-12-08T00:00:00.000Z', '2026-11-30T20:00:00.000Z')],
+  ['says another moment than its snapshot', (w) => put(inOut(w, WEEK.general), fs.readFileSync(inOut(w, WEEK.general), 'utf8').replace(/^as-of: \S+/m, 'as-of: 2026-12-06T20:00:00.000Z'))],
+  ['has a snapshot with no parts', (w) => change(w, SNAPSHOT, (s) => { s.parts = null; })],
+]) {
+  test(`when the general report of the week ${what}, only that one is made`, () => {
+    const w = fullWorld();
+    assert.equal(runAt(w, FIRST).status, 0);
+    spoil(w);
+    const weeklyFiles = () => [WEEK.weekly, DATA].map((n) => fs.readFileSync(inOut(w, n), 'utf8'));
+    const before = weeklyFiles();
+    const r = runAt(w, LATER);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, onlyGeneral(w));
+    assert.deepEqual(weeklyFiles(), before);
+    assert.equal(result(w, 'F13').at, new Date(FIRST).toISOString());
+    assert.deepEqual(said(w, 'F14'), ['ok', `wrote ${WEEK.general}`, [], inOut(w, WEEK.general)]);
+    assert.equal(result(w, 'F14').at, new Date(LATER).toISOString());
+  });
+}
+
+test('--again writes both reports of a week that has them, wherever it stands, and is no part of the report', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  // It has to be out before the options are read in pairs: first, between two of them and last.
+  for (const args of [['--again', '--out', w.out, '--root', w.root], ['--out', w.out, '--again', '--root', w.root], ['--out', w.out, '--root', w.root, '--again']]) {
+    const r = weeklyAt(w, LATER, args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, bothWritten(w), args.join(' '));
+    assert.doesNotMatch(weeklyData(w).sources.command, /--again/);
+    for (const id of ['F13', 'F14']) assert.equal(result(w, id).at, new Date(LATER).toISOString(), id);
+  }
+  assert.equal(runAt(w, LATER).stdout, lines(w, 'exists', WEEK.weekly, WEEK.general));
+});
+
+test('a run with a window of its own writes its report over the one of the week, with or without --again', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  const before = [stored(w, 'F13'), stored(w, 'F14')];
+  for (const extra of [['--to', FIRST], ['--to', FIRST, '--again']]) {
+    const r = runAt(w, LATER, extra);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, lines(w, 'wrote', WEEK.weekly, DATA));
+    assert.deepEqual([stored(w, 'F13'), stored(w, 'F14')], before);
+  }
+});
+
+const THIRD = '2026-12-09T10:00:00-05:00';
+// Makes the write of a file that ends with `ends` fail, after the first half of its text when `half` is set.
+const failWrite = (ends, half = false) => ['--import', `data:text/javascript,${encodeURIComponent(`import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const real = fs.writeFileSync;
+fs.writeFileSync = (p, text, ...rest) => {
+  if (!String(p).endsWith(${JSON.stringify(ends)})) return real(p, text, ...rest);
+  if (${half}) real(p, text.slice(0, text.length / 2), ...rest);
+  throw Object.assign(new Error('injected'), { code: 'EPERM' });
+};
+syncBuiltinESMExports();`)}`];
+const failingGeneral = () => ({ nodeArgs: failWrite(`${WEEK.general}.tmp`) });
+
+test('a run by hand that wrote the .md of another window and not its .json does not keep the next run quiet', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  const hand = runAt(w, LATER, ['--to', '2026-12-07T19:00:00Z'], { nodeArgs: failWrite(DATA) });
+  assert.equal(hand.status, 1, hand.stderr);
+  const r = runAt(w, LATER);
+  assert.equal(r.stdout, bothWritten(w), r.stderr);
+});
+
+test('a run that stopped half way through the .md leaves F13 failed until a run writes the report', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  const stopped = runAt(w, LATER, ['--again'], { nodeArgs: failWrite(WEEK.weekly, true) });
+  assert.equal(stopped.status, 1, stopped.stderr);
+  assert.equal(result(w, 'F13').status, 'failed');
+  const r = runAt(w, THIRD);
+  assert.equal(r.stdout, bothWritten(w), r.stderr);
+  assert.equal(result(w, 'F13').at, new Date(THIRD).toISOString());
+});
+
+const runFailingGeneral = (w, extra) => {
+  const r = runAt(w, LATER, extra, failingGeneral());
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(result(w, 'F14').status, 'failed');
+};
+// Each leaves a weekly report written after the general one beside it, and returns the arguments of the runs that follow.
+for (const [what, older] of [
+  ['another config', (w) => {
+    const config = JSON.parse(fs.readFileSync(path.join(REPO, 'tools', 'metrics', 'config.json'), 'utf8'));
+    config.score.start = 77;
+    const extra = ['--config', put(path.join(w.dir, 'config.json'), JSON.stringify(config))];
+    runFailingGeneral(w, extra);
+    return extra;
+  }],
+  ['another items root with folders of the same names', (w) => {
+    fs.cpSync(w.root, `${w.root}-2`, { recursive: true });
+    const extra = ['--root', `${w.root}-2`];
+    runFailingGeneral(w, extra);
+    return extra;
+  }],
+  ['the same arguments and --again', (w) => {
+    runFailingGeneral(w, ['--again']);
+    return [];
+  }],
+  ['a run that stopped after the weekly file', (w) => {
+    const r = call(w, `const { main } = await import(${JSON.stringify(pathToFileURL(path.join(REPO, 'tools', 'metrics', 'week.mjs')).href)});
+process.exitCode = await main(${JSON.stringify(['--out', w.out, '--root', w.root])}, { now: new Date('${LATER}') });`);
+    assert.equal(r.status, 0, r.stderr);
+    return [];
+  }],
+]) {
+  test(`an older general report beside a weekly one of ${what} is written again, and never turns F14 ok by itself`, () => {
+    const w = fullWorld();
+    assert.equal(runAt(w, FIRST).status, 0);
+    const extra = older(w);
+    const still = runAt(w, THIRD, extra, failingGeneral());
+    assert.equal(still.stdout, lines(w, 'exists', WEEK.weekly), still.stderr);
+    assert.equal(result(w, 'F14').status, 'failed');
+    const r = runAt(w, THIRD, extra);
+    assert.equal(r.stdout, onlyGeneral(w), r.stderr);
+    assert.deepEqual(said(w, 'F14'), ['ok', `wrote ${WEEK.general}`, [], inOut(w, WEEK.general)]);
+    assert.equal(result(w, 'F14').at, new Date(THIRD).toISOString());
+  });
+}
+
+test('with --claude-home the general report is written again in every run', () => {
+  const w = world();
+  const home = path.join(w.dir, 'other-home');
+  fs.mkdirSync(path.join(home, 'projects'), { recursive: true });
+  const extra = ['--claude-home', home];
+  assert.equal(runAt(w, FIRST, extra).status, 0);
+  fs.mkdirSync(path.join(w.home, '.claude', 'projects'), { recursive: true });
+  const r = runAt(w, LATER, extra);
+  assert.equal(r.stdout, onlyGeneral(w), r.stderr);
+});
+
+test('a general result dated after the run does not keep the general report', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  fs.rmSync(inOut(w, WEEK.general));
+  assert.equal(runAt(w, '2026-12-10T09:00:00-05:00').status, 0);
+  const r = runAt(w, LATER);
+  assert.equal(r.stdout, onlyGeneral(w), r.stderr);
+  assert.equal(result(w, 'F14').at, new Date(LATER).toISOString());
+});
+
+test('an items root that is gone ends the run as before, also when the week has its reports', () => {
+  const w = fullWorld();
+  assert.equal(runAt(w, FIRST).status, 0);
+  fs.rmSync(w.root, { recursive: true });
+  const r = runAt(w, LATER);
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /items root not found/);
+  assert.deepEqual(said(w, 'F13'), failed('the weekly report ended with exit 1'));
+});
+
+test('the notes file is read before a run stays quiet', () => {
+  const w = fullWorld();
+  const notes = put(path.join(w.dir, 'notes.txt'), 'one\n');
+  const extra = ['--notes', notes];
+  assert.equal(runAt(w, FIRST, extra).status, 0);
+  assert.equal(runAt(w, LATER, extra).stdout, lines(w, 'exists', WEEK.weekly, WEEK.general));
+  put(notes, 'two\n');
+  const changed = runAt(w, THIRD, extra);
+  assert.equal(changed.stdout, bothWritten(w), changed.stderr);
+  fs.rmSync(notes);
+  const gone = runAt(w, THIRD, extra);
+  assert.equal(gone.status, 1, gone.stdout);
+  assert.match(gone.stderr, /ENOENT/);
+  assert.deepEqual(said(w, 'F13'), failed('the weekly report ended with exit 1'));
 });
 
 // ---- the surprise audit ----

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { control, edit, makeRepo, nestedBare, plant, LFS_MISSING, lfsRepo } from '../worker-report/fixtures/planted.mjs';
 
 const guard = fileURLToPath(new URL('./sensitive-path-guard.mjs', import.meta.url));
 const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
@@ -376,4 +377,35 @@ test('a walk stopped by time says the search took too long, not that the folder 
   assert.equal(problem(slow.r, 'ask', 'search-too-large'), '');
   assert.match(slow.r.decision.permissionDecisionReason, /The search took too long: the guard cannot check the folder\./);
   assert.doesNotMatch(slow.r.decision.permissionDecisionReason, /entries/);
+});
+
+test('a search in a repository that configures commands runs none of them, nor does one in the bare folder a clone carries', async () => {
+  const at = fs.mkdtempSync(path.join(root, 'planted-'));
+  const env = { HOME: at, USERPROFILE: at };
+  const repo = plant(makeRepo(path.join(at, 'repo')));
+  const nested = nestedBare(fs.mkdtempSync(path.join(root, 'nested-')));
+  for (const [each, folder] of [[repo, repo.dir], [nested, nested.lib]]) {
+    fs.writeFileSync(`${folder}/x.pem`, 'fake\n'); // the search asks git whether it is ignored
+    edit(folder);
+    each.ran();
+    assert.equal(problem(await send('Grep', { pattern: 'one', path: folder }, { env }), 'deny'), '', folder);
+    assert.ok(!each.ran(), `${folder} ran its own command`);
+    control(each, folder);
+  }
+});
+
+test('a search in the bare folder a clone carries does not take what its .gitignore names for ignored', async () => {
+  const at = fs.mkdtempSync(path.join(root, 'ignoring-'));
+  const nested = nestedBare(at);
+  fs.writeFileSync(`${nested.lib}/.gitignore`, 'x.pem\n'); // read only where git takes the folder for a repository
+  fs.writeFileSync(`${nested.lib}/x.pem`, 'fake\n');
+  assert.equal(problem(await send('Grep', { pattern: 'one', path: nested.lib }, { env: { HOME: at, USERPROFILE: at } }), 'deny'), '');
+});
+
+test('after a search in an ordinary Git LFS repository the work tree is as it was', { skip: LFS_MISSING }, async () => {
+  const repo = lfsRepo(fs.mkdtempSync(path.join(root, 'lfs-')));
+  fs.writeFileSync(`${repo.dir}/x.pem`, 'fake\n');
+  const before = repo.tree();
+  assert.equal(problem(await send('Grep', { pattern: 'one', path: repo.dir }, { env: repo.env }), 'deny'), '');
+  assert.deepEqual(repo.tree(), before);
 });

@@ -320,6 +320,14 @@ test('the liveness job runs the check of the checkout on the home, saves its who
   assert.equal(w.report(), LIVENESS_OUT);
 });
 
+test('a healthy liveness job is ok with 0 broken and a report of the day', () => {
+  const w = world();
+  const said = w.job('liveness', { FAKE_STDOUT: HEALTHY.liveness });
+  assert.match(w.reports()[0], /^liveness-\d{4}-\d{2}-\d{2}\.txt$/);
+  assert.deepEqual(said, { status: 'ok', summary: '0 broken, 0 dormant, 0 unknown', named: [], artifact: path.join(w.state, w.reports()[0]) });
+  assert.equal(w.report(), HEALTHY.liveness);
+});
+
 test('without --home the home of the user is used', () => {
   const w = world();
   const r = w.run(['doctor'], { FAKE_STDOUT: HEALTHY.doctor });

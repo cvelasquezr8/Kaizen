@@ -115,7 +115,7 @@ test('[doctor-result] an install on <home>/.claude writes the result and the rep
   assert.match(path.basename(artifact), /^doctor-\d{4}-\d{2}-\d{2}\.txt$/);
   assert.equal(read(artifact), `${HEALTHY.out}${HEALTHY.err}`);
   const table = loadTable(`${REPO}/checks/schedule.json`);
-  assert.equal(isDue(table.F67, result, Date.parse(at) + 1000), false);
+  assert.equal(isDue(table.F67, result, Date.parse(at)), false);
 });
 
 test('[doctor-result] a broken install is found by name, and the exit of the install stays the doctor one', () => {

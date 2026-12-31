@@ -1,5 +1,5 @@
 // Tests for checks/check-prompts.mjs. Every case builds a scratch root in the OS temp dir with only the files it needs.
-// Real-repo tests (budget:6, routing:6, section:2) read the repo this file lives in.
+// Real-repo tests (budget:6, routing:6, section:2, change request) read the repo this file lives in.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -644,6 +644,40 @@ test('routing:7 skills named none and tie are not confused with the no-winner re
     `WARN ${CASES} | routing | "zzzz qqqq" expected none, got none`,
     `WARN ${CASES} | routing | "mango" expected tie, got tie`,
   ]);
+});
+
+// ---- a bug worded as a change request ----
+
+// The description systematic-debugging had before it named such a bug, and the shipped case that needs the newer one.
+const OLD_DEBUGGING = 'Use when facing any bug, test failure or unexpected behavior, before proposing a fix';
+const BUG_AS_CHANGE = 'Change the invoice total so it includes the tax, the amount it shows today is wrong';
+// Requests where nothing is wrong today: a plain change, and two that carry the word "request".
+const NOTHING_WRONG = ['Change the invoice footer so it also shows the payment due date', 'Change the request timeout to thirty seconds', 'Add a test for the new request header'];
+
+test('change request: every shipped case routes as it expects with the shipped descriptions', () => {
+  const r = lint(REPO);
+  assert.equal(r.code, 0);
+  assert.match(r.last ?? '', /^PROMPTS (OK|WARN)/, 'the lint ran to its end');
+  assert.deepEqual([...kind(r, 'config'), ...kind(r, 'routing')], []);
+  const cases = JSON.parse(fs.readFileSync(path.join(REPO, CASES), 'utf8'));
+  for (const [prompt, expect] of [[BUG_AS_CHANGE, 'trigger'], ...NOTHING_WRONG.map((p) => [p, 'no-trigger'])]) {
+    assert.ok(cases.some((c) => c.prompt === prompt && c.skill === 'systematic-debugging' && c.expect === expect), `missing ${expect} case: ${prompt}`);
+  }
+});
+
+test('change request: with the older description the bug worded as a change fails by name, and no other case does', () => {
+  const files = { [CASES]: fs.readFileSync(path.join(REPO, CASES), 'utf8') };
+  for (const e of fs.readdirSync(path.join(REPO, 'skills'), { withFileTypes: true })) {
+    const rel = `skills/${e.name}/SKILL.md`;
+    if (e.isDirectory() && fs.existsSync(path.join(REPO, rel))) files[rel] = fs.readFileSync(path.join(REPO, rel), 'utf8');
+  }
+  const debugging = 'skills/systematic-debugging/SKILL.md';
+  const shipped = files[debugging];
+  files[debugging] = shipped.replace(/^description:.*$/m, `description: ${OLD_DEBUGGING}`);
+  assert.notEqual(files[debugging], shipped, 'the shipped description is not the older one');
+  const fails = kind(lint(fixture(files)), 'routing');
+  assert.equal(fails.length, 1, fails.join('\n'));
+  assert.ok(fails[0].startsWith(`WARN ${CASES} | routing | "${BUG_AS_CHANGE.slice(0, 60)}" expected systematic-debugging, got `), fails[0]);
 });
 
 // ---- T6 section order ----

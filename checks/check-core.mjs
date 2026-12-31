@@ -50,7 +50,7 @@ const section = (name) => {
 // 3. required phrases per section (each phrase encodes one rule; case-sensitive)
 const required = {
   Header: ["~/.claude/CLAUDE.md", "Information only", "KAIZEN_ROOT", "relative to the Kaizen repo root",
-    "Status: v1 (method docs, templates, roadmap and changelog exist)."],
+    "Status: v1 (method docs, templates, roadmap and changelog exist).", "a marked rule binds in full"],
   Lanes: ["Kaizen: Answer", "Kaizen: Change", "Kaizen: Item", "read-only", "Writes no project files", "Memory saves are always allowed",
     "a validator command and an `Expected:` line", "Close with \"Done means\"", "discovery gate", "exact words", "Item-only"],
   "Who decides": ["The owner decides product and business questions", "strongest model at high effort", "latest Opus model", "The orchestrator owns git",
@@ -63,7 +63,7 @@ const required = {
     "fixture names", "log and error messages", "commit messages", "Never create files, folders or scaffolding outside the approved work",
     "Never reformat untouched code", "Never install a skill, plugin or tool before checking", "Never trust an owner answer"],
   "Planning gate (Item lane)": ["Clean goal", "verbatim", "`VERIFIED`", "`OWNER-SAID`", "`ASSUMED`", "`GAP`", "Gap register",
-    "A plan with open blocking gaps is not approved", "only findings the finding verifier confirms", "The score is advice", "(90/100 expected)", "every hard gate of the plan lint passes", "every confirmed cutting finding is fixed", "one recheck by a blind model that did not write the plan finds those fixes in place. (not yet practiced)", "Teach-back", "rounds of numbered questions", "recommended answer",
+    "A plan with open blocking gaps is not approved", "only findings the finding verifier confirms", "The score is advice", "(90/100 expected)", "every hard gate of the plan lint passes", "every confirmed cutting finding is fixed", "one recheck by a blind model that did not write the plan finds those fixes in place. (in part)", "Teach-back", "rounds of numbered questions", "recommended answer",
     "never renamed, translated or deleted", "becomes `dropped` with its reason", "A `done` row without a validator is not done",
     "paired final-review (audit) table"],
   "Done means": ["validator ran and passed", "Auditors reported by risk tier", "one blind `critic`", "three one-lens agents when the diff touches `hooks/`", "`risk high, three-agent panel`", "the task stays \"pending validation\", never approved",
@@ -115,7 +115,7 @@ const canonical = [
   ["Git, branches, commits, merge rules, secrets, destructive actions", "`method/safety.md`"],
   ["Free-RAM checks, quota, handoff, Windows and macOS", "`method/runtime.md`"],
   ["Writing technical or business docs", "`method/docs.md`"],
-  ["A task matches a skill, plugin, agent, MCP server, hook or tool: use it on your own, never wait for the owner to name it; how to get it", "`catalog/*.md`"],
+  ["A task matches a skill, plugin, agent, MCP server, hook or tool: use it on your own, never wait for the owner to name it; how to get it (guidance)", "`catalog/*.md`"],
   ["Templates for goal, brief, gaps, task table, audit", "`templates/`"],
   ["Future plans", "`ROADMAP.md`"],
   ["Why the method changed", "`CHANGELOG.md`"],

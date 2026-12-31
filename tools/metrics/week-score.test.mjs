@@ -174,6 +174,21 @@ async function run(argv) {
   try { return { code: await main(argv), out: out.join('\n'), err: err.join('\n') }; } finally { console.log = log; console.error = error; }
 }
 
+test('the weekly command over a window with a closed and audited task writes its score under Score per task and the first pass yield', async (t) => {
+  const root = scratch(t);
+  fs.mkdirSync(path.join(root, '001 - Alpha', 'metrics'), { recursive: true });
+  fs.writeFileSync(path.join(root, '001 - Alpha', 'metrics', 'ledger.jsonl'), `${JSON.stringify(audit('T1', 1))}\n${JSON.stringify(close('T1'))}\n`);
+  const config = path.join(scratch(t), 'config.json');
+  fs.writeFileSync(config, JSON.stringify({ ...loadConfig(), score: WEIGHTS }));
+  const out = scratch(t);
+  const r = await run(['--from', FROM, '--to', TO, '--root', root, '--claude-home', scratch(t), '--codex-home', scratch(t), '--config', config, '--out', out]);
+  assert.equal(r.code, 0, r.err);
+  const report = fs.readFileSync(path.join(out, 'WEEKLY-REPORT-2026-12-14.md'), 'utf8');
+  // 1 confirmed: 100 - 15 = 85, and the only audited task did not pass its first round.
+  assert.ok(report.includes(`\n### Score per task\n\n${HEAD}\n| 001 - Alpha | T1 | 85 | 1 | 1 | 0 |\n`), report);
+  assert.ok(report.includes('\n- first pass yield: 0.0% (0 of 1 closed tasks with a round 1 audit; 0 without one are left out)\n'), report);
+});
+
 test('a ledger that is there and cannot be read ends the command and is named; a missing one counts as empty', async (t) => {
   const root = scratch(t);
   fs.mkdirSync(path.join(root, '001 - Alpha'));

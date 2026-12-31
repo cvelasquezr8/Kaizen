@@ -78,10 +78,10 @@ function kaizenFixture(t, { lessons = 0 } = {}) {
   };
   put('skills/table-audit/check-audit.mjs', "console.log('stub check'); process.exit(0);\n");
   put('checks/check-lessons.mjs', `console.log('stub check'); process.exit(${lessons});\n`);
-  put('CORE.md', ['# Core', 'Practice: a rule is proven when kept. (not yet practiced) (guidance) Log mode Known defect', '- Plan judge scores the plan. (not yet practiced)', '- Ask the owner in rounds. (guidance)', '- Teach-back is done. Not Yet Practiced and (guidance)', ''].join('\n'));
+  put('CORE.md', ['# Core', 'Practice: a rule is proven when kept. (not yet practiced) (in part) (guidance) Log mode Known defect', '- Plan judge scores the plan. (not yet practiced)', '- Ask the owner in rounds. (guidance)', '- Teach-back is done. Not Yet Practiced and (guidance)', '- Gap register holds the gaps. (in part)', ''].join('\n'));
   put('README.md', '# Readme\nKnown defect: none worth noting.\n');
   put('method/a.md', '# A\nThis is NOT YET PRACTICED today.\n');
-  put('method/b.md', '# B\nNothing here.\n');
+  put('method/b.md', '# B\n(in part) Kept in some cases.\nKept in part of the cases, with no mark.\n');
   put('method/skip.txt', '(not yet practiced)\n');
   put('catalog/hooks.md', '| a | Log mode |\n| b | Known defect |\n');
   put('catalog/tools.md', 'Alive (guidance) and still (guidance) here.\n');
@@ -357,13 +357,25 @@ test('a week without closes has zero counts and says 0 of 0 window closes have a
 test('markers: each kind is counted per line and per file, the Practice line and other folders are skipped', async (t) => {
   const P = practiceOf(await build(world(t)));
   assert.equal(P.markers.error, null);
-  const by = Object.fromEntries(P.markers.files.map((f) => [f.file, [f.notYetPracticed, f.guidance, f.logMode, f.knownDefect]]));
-  assert.deepEqual(by, { 'CORE.md': [2, 2, 0, 0], 'README.md': [0, 0, 0, 1], 'catalog/hooks.md': [0, 0, 1, 1], 'catalog/tools.md': [0, 1, 0, 0], 'method/a.md': [1, 0, 0, 0] });
+  const by = Object.fromEntries(P.markers.files.map((f) => [f.file, [f.notYetPracticed, f.inPart, f.guidance, f.logMode, f.knownDefect]]));
+  assert.deepEqual(by, { 'CORE.md': [2, 1, 2, 0, 0], 'README.md': [0, 0, 0, 0, 1], 'catalog/hooks.md': [0, 0, 0, 1, 1], 'catalog/tools.md': [0, 0, 1, 0, 0], 'method/a.md': [1, 0, 0, 0, 0], 'method/b.md': [0, 1, 0, 0, 0] });
   // sorted: by code unit or by locale, either is sorted
   const names = P.markers.files.map((f) => f.file);
   assert.ok([sorted(names), [...names].sort((a, b) => a.localeCompare(b))].some((s) => s.join() === names.join()), names.join());
-  assert.deepEqual(P.markers.total, { notYetPracticed: 3, guidance: 3, logMode: 1, knownDefect: 2 });
+  assert.deepEqual(P.markers.total, { notYetPracticed: 3, inPart: 2, guidance: 3, logMode: 1, knownDefect: 2 });
   assert.equal(P.notYetPracticed, 3);
+});
+
+test('markers: a saved report without inPart shows n/a for it, and a measured 0 stays 0', async (t) => {
+  const r = await build(world(t));
+  const old = JSON.parse(JSON.stringify(r));
+  for (const f of old.practice.markers.files) delete f.inPart;
+  delete old.practice.markers.total.inPart;
+  const s = sectionOf(renderOf(old));
+  assert.doesNotMatch(s, /undefined/);
+  assert.match(s, /^\| CORE\.md \| 2 \| n\/a \| 2 \| 0 \| 0 \|$/m);
+  assert.match(s, /^\| Total \| 3 \| n\/a \| 3 \| 1 \| 2 \|$/m);
+  assert.match(sectionOf(renderOf(r)), /^\| catalog\/tools\.md \| 0 \| 0 \| 1 \| 0 \| 0 \|$/m);
 });
 
 test('markers: a missing Kaizen root is an error with no files and null totals', async (t) => {
@@ -452,8 +464,9 @@ test('the section states the estimates, memory and tools lines and the marker ta
   assert.ok(s.includes('memory: not checked (the close hook proves the save)'));
   assert.ok(s.includes('read at run time'));
   for (const line of LIVE_MIXED.lines.slice(1)) assert.ok(s.includes(line), line);
-  assert.match(s, /^\| CORE\.md \| 2 \| 2 \| 0 \| 0 \|$/m);
-  assert.match(s, /^\| Total \| 3 \| 3 \| 1 \| 2 \|$/m);
+  assert.match(s, /^\| File \| Not yet practiced \| In part \| Guidance \| Log mode \| Known defect \|$/m);
+  assert.match(s, /^\| CORE\.md \| 2 \| 1 \| 2 \| 0 \| 0 \|$/m);
+  assert.match(s, /^\| Total \| 3 \| 2 \| 3 \| 1 \| 2 \|$/m);
   assert.ok(s.includes('closed in ledger, not done on board'));
   assert.ok(s.includes('001 A10') && s.includes('001 A11'));
   assert.ok(s.includes('no codex row'));

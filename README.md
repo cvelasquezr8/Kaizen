@@ -161,7 +161,7 @@ The machine-readable contract of all functions, with when each one is due and wh
 - **Current focus:** making the functions marked *Guided* and *Log only* act by themselves on Claude Code, before supporting other agents.
 - **Stability:** there are no versioned releases yet. `main` changes often, so read [`CHANGELOG.md`](CHANGELOG.md) before you update.
 - **License:** [MIT](LICENSE), except the adapted skills listed in [the third-party notices](THIRD-PARTY-NOTICES.md).
-- **Known limits:** guards under heavy memory load can time out and block a call. The method also marks its own rules that the records do not show in use as `(not yet practiced)`.
+- **Known limits:** guards under heavy memory load can time out and block a call. The method also marks each of its own rules that the records do not show kept: `(guidance)`, `(in part)` or `(not yet practiced)`.
 
 ## Roadmap
 1. **Finish Kaizen for Claude Code**, with every function working on its own and together.

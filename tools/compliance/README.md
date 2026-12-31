@@ -18,7 +18,7 @@ Closed tasks are the rows of the first table of `<item-dir>/STATUS.md` with Task
 | `tier` | `audits/<id>-tier.txt` claims `TIER low` and the claim is not proven (see Review tier); the detail names why |
 | `reports` | `audits/<id>-validator.md` or, unless the review tier is a proven low, `audits/<id>-codex.md` is missing; a legacy root file `audits-<ids>-<kind>.md` counts when its dash-separated `<ids>` hold the id as whole parts (`T21-T17` counts for both; `T7b-1` and `T7b-a` do not count for `T7b`) |
 | `gate` | an audit report found has no valid last `kaizen-gate` block, its gate is not `status: PASS` with `blocking: no`, its candidate does not match the row's `delivered:` token, or the validator and codex gates name different candidates |
-| `ledger` | `metrics/ledger.jsonl` has no `task` row with a numeric `estimate.wallMs` (any row of the task; 0 counts), no `tdd` row, no `audit` row, no `codex` row (not needed at a proven low tier) or no `close` row for the task |
+| `ledger` | `metrics/ledger.jsonl` has no `task` row with a numeric `estimate.wallMs` (any row of the task; 0 counts), no `tdd` row, no `audit` row, no `codex` row (not needed at a proven low tier) or no `close` row for the task. The `codex` row is also not asked for when another model made the second audit: no `audit` row of the task names Codex, and an `auditor` holds the word `critic` or two `validator` rows are of the same round (a `panel` row is no second auditor) |
 | `memory` | no memory whose title holds the id as a whole word (see below) |
 
 Item checks are reported as task `item`:
@@ -35,7 +35,7 @@ The check scripts are looked up under `--kaizen-root`, else `KAIZEN_ROOT`, else 
 
 ## Review tier
 
-A task is judged by the validator alone only when its tier file proves the low tier; otherwise the validator and codex reports and the `codex` ledger row are all required. `audits/<id>-tier.txt` has line 1 = the `tools/risk-tier` output line (`TIER <low|medium|high> candidate <id>`) and line 2 = `repo <absolute path> base <40-hex sha>`. The effective tier is low only when all hold:
+A task is judged by the validator alone only when its tier file proves the low tier; otherwise the validator and codex reports and the `codex` ledger row are all required (the `ledger` check above says when the row is not). `audits/<id>-tier.txt` has line 1 = the `tools/risk-tier` output line (`TIER <low|medium|high> candidate <id>`) and line 2 = `repo <absolute path> base <40-hex sha>`. The effective tier is low only when all hold:
 
 - line 1 says `TIER low` with a 40-hex candidate that matches the row's `delivered:` token and the validator gate candidate;
 - the task's own `task` ledger row has `base` and `risk`, `risk` is `normal` and the board row holds no `risk high`;
