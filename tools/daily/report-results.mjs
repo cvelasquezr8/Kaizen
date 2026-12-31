@@ -18,18 +18,14 @@ async function leave(id, status, summary, now, { named = [], artifact = null } =
   }
 }
 
-const filled = (file) => {
-  const stat = fs.statSync(file, { throwIfNoEntry: false });
-  return !!stat?.isFile() && stat.size > 0;
-};
-
 // The weekly report of the week that ended, when the one in the out folder is it: its window, date and path, and the
 // moment it was made. null on any doubt, and then the run writes it: a report that is skipped by mistake is the worse end.
 async function existingWeekly(args, options, now) {
   try {
-    // A run with no items root ends with its usage error, whatever the folder holds.
-    if (!(options['--root'] ?? process.env.KAIZEN_ITEMS_ROOT)) return null;
-    const [{ weekWindow, reportDate }, { loadConfig }] = await Promise.all([import('../metrics/week.mjs'), import('../metrics/session.mjs')]);
+    // A real run ends with an error without its items root or its notes file, so this one cannot be quiet then.
+    fs.readdirSync(options['--root'] ?? process.env.KAIZEN_ITEMS_ROOT);
+    const notes = options['--notes'] === undefined ? null : fs.readFileSync(options['--notes'], 'utf8');
+    const [{ weekWindow, reportDate, renderWeek }, { loadConfig }] = await Promise.all([import('../metrics/week.mjs'), import('../metrics/session.mjs')]);
     const config = loadConfig(options['--config']);
     const { from, to } = weekWindow(now, config);
     const date = reportDate(to, config);
@@ -40,21 +36,34 @@ async function existingWeekly(args, options, now) {
     const command = ['node tools/metrics/metrics.mjs week', ...args.map((a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a))].join(' ');
     // Made before its week was over, it does not cover the week; dated after this moment, its date cannot be believed.
     const covers = data.from === from && data.to === to && madeAt >= Date.parse(to) && madeAt <= +now;
-    const sameInputs = data.sources.command === command && data.sources.missing.length === 0;
-    return covers && sameInputs && filled(file) ? { from, to, date, file, madeAt } : null;
+    const sameInputs = data.sources.command === command && data.notes === notes && data.sources.missing.length === 0;
+    // Only what week.mjs writes: a list in place of the moment, or an object in place of a list, passes the checks above.
+    const asWritten = data.generatedAt === new Date(madeAt).toISOString() && Array.isArray(data.sources.missing);
+    // The .md has to be the text of this .json: a run that stopped between or inside them leaves one that is not.
+    return covers && sameInputs && asWritten && fs.readFileSync(file, 'utf8') === renderWeek(data) ? { from, to, date, file, madeAt } : null;
   } catch { return null; }
 }
 
-// Whether the general report of this week over these items is there. The time of the file proves nothing: git resets it.
-function hasGeneral(file, from, to, items) {
+// Whether the general report that is there can stay. The result has to be an ok of this file from the weekly report on:
+// an older one, or a failure, says nothing of a report made with what this week's weekly one was made with. The file has to
+// verify against its snapshot, and that has to be of this week and these items. The time of the file proves nothing: git
+// resets it. false on any doubt: a report made twice costs minutes, a wrong one that stays costs the week.
+async function hasGeneral(file, { from, to, madeAt }, items, verifyArgs, now) {
   try {
+    const { readResult } = await import('../../checks/schedule.mjs');
+    const stored = readResult(os.homedir(), 'F14');
+    const at = Date.parse(stored?.at);
+    if (!(stored?.status === 'ok' && stored.artifact === path.resolve(file) && at >= madeAt && at <= +now)) return false;
     const snapshot = JSON.parse(fs.readFileSync(`${file}.snapshot.json`, 'utf8'));
-    return filled(file) && snapshot.asOf === to && snapshot.split === from && JSON.stringify(snapshot.items) === JSON.stringify(items);
+    if (!(snapshot.asOf === to && snapshot.split === from && JSON.stringify(snapshot.items) === JSON.stringify(items))) return false;
+    const { main: factoryReport } = await import('../factory-report/factory-report.mjs');
+    const silent = () => {};
+    return await factoryReport(['--verify', file, ...verifyArgs], { log: silent, error: silent }) === 0;
   } catch { return false; }
 }
 
 // The general report beside the weekly one, over the same week. `madeAt` is there when the weekly one was not written
-// again: then a general one that is there is not written again either. Never throws: the weekly report is there.
+// again: only then can a general one that is there stay. Never throws: the weekly report is there.
 async function general(options, { from, to, date, file, madeAt }, now) {
   const failed = (summary) => leave('F14', 'failed', summary, now);
   try {
@@ -68,15 +77,13 @@ async function general(options, { from, to, date, file, madeAt }, now) {
     }
     const name = `GENERAL-REPORT-${date}.md`;
     const out = path.join(path.dirname(file), name);
-    if (madeAt !== undefined && hasGeneral(out, from, to, items)) {
+    const config = options['--config'] === undefined ? [] : ['--config', options['--config']];
+    // With --claude-home the history of the default home, which only this report reads, is in no list of missing sources.
+    const mayStay = madeAt !== undefined && options['--claude-home'] === undefined;
+    if (mayStay && await hasGeneral(out, { from, to, madeAt }, items, ['--root', root, ...config], now)) {
       console.log(`exists ${out}`);
-      const artifact = path.resolve(out);
-      // An ok result of this file stays as it is; any other is replaced, dated to the report and not to this run.
-      const stored = await import('../../checks/schedule.mjs').then((m) => m.readResult(os.homedir(), 'F14'), () => null);
-      if (!(stored?.status === 'ok' && stored.artifact === artifact)) await leave('F14', 'ok', `wrote ${name}`, madeAt, { artifact });
       return;
     }
-    const config = options['--config'] === undefined ? [] : ['--config', options['--config']];
     const args = ['--root', root, ...items.flatMap((i) => ['--item', i]), '--as-of', new Date(to).toISOString(), '--split', new Date(from).toISOString(), ...config, '--out', out];
     const { main: factoryReport } = await import('../factory-report/factory-report.mjs');
     const code = await factoryReport(args, { now: () => +now });

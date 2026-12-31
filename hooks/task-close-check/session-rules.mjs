@@ -6,7 +6,8 @@
 //   due      the causes, as a list or from a generator, which keeps those it gave before a failure. Each is { item, key, ... }:
 //            the folder of the item it is about, and a short stable text that names the cause, never free text of the transcript.
 //            A cause with info, a fixed text plus ids, is only told: missing and command are not asked, and that text is one
-//            line of the Stop, with no refusal and no decision line, once for each session, rule, item and cause key
+//            line of the Stop, with no refusal and no decision line, once for each session, rule, item and cause key. A cause
+//            may hold seen, fields with times and fixed words only, which are added to its decision line
 //   missing  null when the proof is there, else the text of what is missing
 //   command  the command or skill that leaves the proof: asked in both modes, and one that is no text or an empty one is a
 //            failure of the cause
@@ -27,10 +28,16 @@
 // The rule archive is due when this session wrote a file of <item>/handoffs/ that is still there, at any time; its proof is a
 // folder of <item>/archived-sessions/ that holds <session id>.jsonl. In one Stop, an item whose line of handoff is printed
 // gets none of archive, as that line holds its command.
-// Both rules count an edit tool by its call. A shell command counts for a handoff it names when the file changed (the later
-// of its ctime and creation time) at the crossing (handoff) or the call (archive) or later, with 2 seconds to its side.
-// Still wrong: a file that another session changes afterwards counts, and on Windows Copy-Item over a file that is there
-// keeps both times, so such a write does not.
+// Both rules count an edit tool by its call. By the shell a handoff counts when a command that did not fail names it with its
+// folder, and it was last changed (the later of its ctime and creation time) while a command that gives its name ran, be it
+// that one or another, also one that failed or one that names the folder apart, as in `cd handoffs && sed -i s/a/b/ <name>`.
+// A command runs from its call to its result, or up to 10 minutes after a call with no result, with 2 seconds to each side; for
+// handoff the calls are at the crossing or later too.
+// Still wrong: a file that another session changes while such a command runs, or waits and is refused, counts, also in the 10
+// minutes of a call whose result stands before it or that is written twice. Still missed: a handoff that was changed later, before the Stop, by another
+// session or by a command of this one that does not hold both its folder and its name (a pattern, git pull, a cd of an earlier
+// call), what a command in the background writes after its result, a handoff that only commands that failed name with its
+// folder, and on Windows Copy-Item over a file that is there, as it keeps both times.
 // The rule memory-fallback is due when a save of this session was lost as the memory server did not answer, with no save without
 // an error after it, or the server is in its last list of failed servers with no answer after it, or when the session listed its
 // deferred tools, sent no call to it, no server of that name is still connecting and the profile has none; its proof is a save
@@ -80,7 +87,7 @@ const { writingText } = await import('./close-rules.mjs').catch((err) => ({ writ
 
 const EDIT_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 const SHELL_TOOLS = ['Bash', 'PowerShell'];
-const HANDOFFS = /handoffs[\\/]/i;
+const HANDOFFS = /handoffs(?![\w-])/i;
 const MEMORY_SERVER = 'engram';
 const MEMORY_TOOL = `mcp__${MEMORY_SERVER}__`;
 // The calls that save what the session did.
@@ -100,7 +107,7 @@ const FALLBACK_SAVED = /^(?:created|updated) .+\.md\r?$/m;
 // The commands that move the folder of the shell.
 const MOVES = new Set(['cd', 'chdir', 'pushd', 'push-location', 'set-location', 'sl', 'popd', 'pop-location']);
 const GIT_PROGRAM = /(?:^|[\\/])git(?:\.exe)?$/i;
-// What two clocks may differ, and how long a call of git commit with no result may have run.
+// What two clocks may differ, and how long a call with no result may have run.
 const CLOCKS = 2000;
 const NO_RESULT = 10 * 60_000;
 // What one child of git may take, and all of them at one Stop: the hook has 30 seconds for all it does.
@@ -189,22 +196,27 @@ function changedAt(file) {
   return stat ? Math.max(stat.ctimeMs, stat.birthtimeMs) : 0;
 }
 
-// Whether a file directly in <item>/handoffs/ was written by a call of this session, with since at that time or later: the
-// reply that crosses the limit was already over it. A shell command that names the file may only read it, or write the one
-// of that name in another item, so it counts when the file changed since then, or with no since after the call, with 2
-// seconds for two clocks that differ.
+// What shows that a call of this session wrote a file directly in <item>/handoffs/, with since at that time or later: the
+// reply that crosses the limit was already over it. Undefined when nothing does. A shell command that names the file may only
+// read it, or write the one of that name in another item, so one that worked has to name it with its folder, and the file was
+// last changed while a command that gives its name ran: from its time to that of its result, or up to NO_RESULT after a call
+// with none, with 2 seconds to each side for two clocks that differ. That command may have failed after its write. Of a shell
+// command the answer is its time, that of the change, which is gone once the file changes again, and whether the call had a
+// result; of an edit tool it is empty.
 function handedOff(item, since, writes = new Map()) {
-  const entries = entriesOf(path.join(item, 'handoffs'));
   const later = [...writes.values()].filter(({ at }) => since === undefined || at >= since);
-  return entries.some((entry) => {
-    if (!entry.isFile()) return false;
+  for (const entry of entriesOf(path.join(item, 'handoffs'))) {
+    if (!entry.isFile()) continue;
     const named = slashed(`handoffs/${entry.name}`);
     // The path of an edit is compared from the name of the item on, as its folder may have moved since.
     const file = slashed(`/${path.basename(item)}/${named}`);
-    return later.some((write) => (write.file
-      ? write.file.endsWith(file)
-      : namesWhole(write.text, named) && changedAt(path.join(item, 'handoffs', entry.name)) >= (since ?? write.at) - 2000));
-  });
+    if (later.some((write) => write.file?.endsWith(file))) return {};
+    if (!later.some(({ text, failed }) => text && !failed && namesWhole(text, named))) continue;
+    const changed = changedAt(path.join(item, 'handoffs', entry.name));
+    const call = later.find(({ text, at, end = at + NO_RESULT }) => text && changed >= at - CLOCKS && changed <= end + CLOCKS
+      && namesWhole(text, slashed(entry.name)));
+    if (call) return { called: iso(call.at), changed: iso(changed), ended: call.end === undefined ? 'no-result' : 'result' };
+  }
 }
 
 // A value inside a command: bare where a shell takes it as one word, else quoted. One with a character a shell acts on is
@@ -331,7 +343,7 @@ function gitOptions(until) {
 }
 
 function gitIn(dir, args, until, extra) {
-  const r = git(dir, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.quotePath=false', '--no-pager', ...args], { ...gitOptions(until), ...extra });
+  const r = git(dir, ['-c', 'core.quotePath=false', '--no-pager', ...args], { ...gitOptions(until), ...extra });
   if (r.error || r.status !== 0) throw new Error(`git ${args[0]} failed in ${shellWord(dir)} (${r.error?.code ?? `exit ${r.status}`})`);
   return r.stdout;
 }
@@ -557,7 +569,10 @@ export const RULES = [{
   *due({ items, writes }) {
     // With nothing written, no folder of an item is read.
     if (!writes) return;
-    for (const { dir } of items) if (handedOff(dir, undefined, writes)) yield { item: dir, key: 'handoff-written' };
+    for (const { dir } of items) {
+      const seen = handedOff(dir, undefined, writes);
+      if (seen) yield { item: dir, key: 'handoff-written', seen };
+    }
   },
   missing: ({ item }, { session }) => (archivedIn(item, session) ? null : 'a handoff was written and this session is not archived in the item'),
   command: ({ item }, { session }) => archiveCommand(item, session),
@@ -626,13 +641,17 @@ function readContext(seen, entry) {
   else delete seen.crossed;
 }
 
-// The calls of one entry that may have written a handoff, by their id: the time, and the path of an edit tool or the text of
-// a shell command. One that failed is dropped. Nothing else is kept, as a transcript may be very large.
+// The calls of one entry that may have written a handoff, by their id: the time, that of the result, and the path of an edit
+// tool or the text of a shell command. An edit that failed is dropped; a command may write and then fail, so it is kept as
+// failed. Nothing else is kept, as a transcript may be very large.
 function readWrites(seen, entry) {
   const content = entry?.message?.content;
   if (!Array.isArray(content)) return;
   for (const item of content) {
-    if (item?.type === 'tool_result' && item.is_error) seen.writes?.delete(item.tool_use_id);
+    const call = item?.type === 'tool_result' ? seen.writes?.get(item.tool_use_id) : undefined;
+    // A result with no time leaves an end that no change of a file is within.
+    if (call?.file && item.is_error) seen.writes.delete(item.tool_use_id);
+    else if (call) Object.assign(call, { end: Date.parse(entry.timestamp), failed: Boolean(item.is_error) });
     if (item?.type !== 'tool_use') continue;
     const edit = EDIT_TOOLS.includes(item.name);
     const written = edit ? item.input?.file_path ?? item.input?.notebook_path : SHELL_TOOLS.includes(item.name) ? item.input?.command : undefined;
@@ -911,7 +930,7 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
         if (typeof command !== 'string' || !command) throw new Error('it gives no command');
         const reason = `${rule.serves} in ${shellWord(item)}: ${what}`;
         const refusal = modes.modeOf(rule.name) === 'enforce' ? printable(`task-close-check: ${reason}: ${command}`) : undefined;
-        found.push({ key, rule, item, cause: cause.key, reason: printable(reason), refusal });
+        found.push({ key, rule, item, cause: cause.key, seen: cause.seen, reason: printable(reason), refusal });
       } catch (err) {
         fails(` in ${shellWord(path.basename(String(cause?.item)))}`, err);
       }
@@ -932,7 +951,7 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
   }
   const unwritten = [];
   let why;
-  for (const { rule, item, cause, reason, refusal, info } of fresh) {
+  for (const { rule, item, cause, seen, reason, refusal, info } of fresh) {
     if (info) {
       lines.push(info);
       continue;
@@ -941,7 +960,7 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
     const inHandoffLine = rule.name === 'archive' && fresh.some((other) => other.rule.name === 'handoff' && other.item === item && other.refusal);
     if (refusal && !inHandoffLine) refusals.push(refusal);
     try {
-      logDecision({ guard: ENTRY, rule: rule.name, verdict: refusal ? 'deny' : 'would-deny', reason, session, item, serves: rule.serves, cause });
+      logDecision({ guard: ENTRY, rule: rule.name, verdict: refusal ? 'deny' : 'would-deny', reason, session, item, serves: rule.serves, cause, ...seen });
     } catch (err) {
       why ??= whyOf(err);
       unwritten.push(`${rule.name} in ${shellWord(item)} (${cause})`);
@@ -952,7 +971,7 @@ export function askSession({ rules = RULES, facts, modes, home = guardHome(), se
 }
 
 // One line for each home with the mode of each rule, then the verdict: OK when the entry of every home names every rule of
-// DEFAULTS and no other. Returns the exit code.
+// DEFAULTS and no other, and each rule has the mode it is shipped with, which is that of DEFAULTS. Returns the exit code.
 function main([flag, ...homes]) {
   if (flag !== '--modes' || !homes.length || homes.includes('')) {
     console.error('usage: node session-rules.mjs --modes <guard home>...');
@@ -976,6 +995,7 @@ function main([flag, ...homes]) {
       if (!entry) wrong.push(`${shown}: no ${ENTRY} entry`);
       else if (left.length) wrong.push(`${shown}: leaves out ${left.join(', ')}`);
       if (unknown.length) wrong.push(`${shown}: unknown ${unknown.join(', ')}`);
+      for (const name of names) if (modeOf(name) !== DEFAULTS[name]) wrong.push(`${shown}: not as shipped ${name} ${modeOf(name)}`);
     } catch (err) {
       wrong.push(`${shown}: ${whyOf(err)}`);
     }

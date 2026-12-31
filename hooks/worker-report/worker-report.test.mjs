@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeShare } from './fixtures/fake-share.mjs';
+import { control, edit, makeRepo as planRepo, nestedBare, plant, plantNamed, LFS_MISSING, lfsRepo, setup as planted } from './fixtures/planted.mjs';
 
 const hook = fileURLToPath(new URL('./worker-report.mjs', import.meta.url));
 const fixture = (name) => fs.readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)), 'utf8');
@@ -893,4 +894,113 @@ test('build lines: an unreadable guards.json asks nothing, an unknown rule name 
     fs.chmodSync(stateFile, 0o666);
     assert.equal(s.decisions().length, marked);
   }
+});
+
+// What the hook says about a run that edited one file and claims it.
+const attested = (s, name, cwd, file) => {
+  const r = s.run(s.input({ cwd, agent_transcript_path: s.transcript({ name: `${name}.jsonl`, files: [file] }), last_assistant_message: report({ files_changed: `${file} - edited` }) }));
+  assert.equal(r.status, 0, r.stderr);
+  return s.last().attest;
+};
+
+test('the report of a run in a repository that configures commands runs none of them, nor does one of the bare folder a clone carries', (t) => {
+  const s = setup(t);
+  const repo = plant(planRepo(path.join(s.dir, 'planted')));
+  edit(repo.dir);
+  repo.ran();
+  assert.equal(attested(s, 'planted', repo.dir, `${repo.dir}/a.txt`), 'ok', JSON.stringify(s.last()));
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
+  const nested = nestedBare(fs.mkdtempSync(path.join(s.dir, 'nested-')));
+  edit(nested.lib);
+  nested.ran();
+  assert.equal(attested(s, 'nested', nested.dir, `${nested.lib}/a.txt`), 'could-not-check');
+  assert.ok(!nested.ran(), 'the bare folder of the clone ran its command');
+  control(nested, nested.lib);
+});
+
+test('a filter that cannot be turned off leaves the report unchecked, never attested', (t) => {
+  const s = setup(t);
+  const repo = plantNamed(planRepo(path.join(s.dir, 'named')));
+  edit(repo.dir);
+  repo.ran();
+  assert.equal(attested(s, 'named', repo.dir, `${repo.dir}/a.txt`), 'could-not-check');
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
+});
+
+test('after the check of a report in an ordinary Git LFS repository the work tree is as it was', { skip: LFS_MISSING }, (t) => {
+  const s = setup(t);
+  const repo = lfsRepo(s.dir);
+  const before = repo.tree();
+  const r = s.run(s.input({ cwd: repo.dir, agent_transcript_path: s.transcript({ name: 'lfs.jsonl', files: [`${repo.dir}/x.bin`] }), last_assistant_message: report({ files_changed: 'x.bin - edited' }) }), repo.env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(s.last().attest, 'ok', JSON.stringify(s.last()));
+  assert.deepEqual(repo.tree(), before);
+});
+
+// A repository that holds one submodule, sm, both committed.
+const withSubmodule = (s) => {
+  const top = planRepo(path.join(s.dir, 'top'));
+  const sm = planRepo(path.join(top.dir, 'sm'));
+  fs.writeFileSync(path.join(top.dir, '.gitmodules'), '[submodule "sm"]\n\tpath = sm\n\turl = ./sm\n');
+  planted(top.dir, 'add', '.gitmodules', 'sm');
+  planted(top.dir, 'commit', '-q', '-m', 'sm');
+  return { top, sm };
+};
+const claimed = (s, name, cwd, claim) => {
+  const r = s.run(s.input({ cwd, agent_transcript_path: s.transcript({ name: `${name}.jsonl` }), last_assistant_message: report({ files_changed: `${claim} - edited by the codemod` }) }));
+  assert.equal(r.status, 0, r.stderr);
+  return s.last().attest;
+};
+
+test('a claim of a submodule, or of a file in it, that a command changed is true; a claim of what is unchanged there is not', (t) => {
+  const s = setup(t);
+  const { top, sm } = withSubmodule(s);
+  assert.equal(claimed(s, 'clean', top.dir, 'sm'), 'failed');
+  fs.writeFileSync(path.join(sm.dir, 'a.txt'), 'by a script\n');
+  assert.equal(claimed(s, 'whole', top.dir, 'sm'), 'ok');
+  assert.equal(claimed(s, 'file', top.dir, 'sm/a.txt'), 'ok');
+  assert.equal(claimed(s, 'other', top.dir, 'sm/b.txt'), 'failed');
+});
+
+// The verdict and the errors for a report that claims `claims`, from a run that used no editing tool.
+const judged = (s, cwd, claims) => {
+  const r = s.run(s.input({ cwd, last_assistant_message: report({ files_changed: claims.map((c) => `${c} - edited by the codemod`) }) }));
+  assert.equal(r.status, 0, r.stderr);
+  return { got: [s.last().verdict, s.last().attest], errors: r.out ? numbered(r.out) : [] };
+};
+
+test('a claim in an ignored folder whose .git file points nowhere keeps its error, and so does a false claim beside it', (t) => {
+  const s = setup(t);
+  const repo = planRepo(path.join(s.dir, 'plain'));
+  fs.mkdirSync(path.join(repo.dir, '.git', 'info'), { recursive: true });
+  fs.appendFileSync(path.join(repo.dir, '.git', 'info', 'exclude'), 'old/\n');
+  fs.mkdirSync(path.join(repo.dir, 'old'));
+  fs.writeFileSync(path.join(repo.dir, 'old', '.git'), 'gitdir: ./nowhere\n');
+  fs.writeFileSync(path.join(repo.dir, 'old', 'f.txt'), 'one\n');
+  assert.deepEqual(judged(s, repo.dir, ['b.txt', 'old/f.txt']), blocked(NOT_CHANGED('b.txt'), NOT_CHANGED('old/f.txt')));
+});
+
+test('a claim of a clean submodule with a filter that cannot be turned off keeps its error, and so does a false claim beside it', (t) => {
+  const s = setup(t);
+  const { top, sm } = withSubmodule(s);
+  plantNamed(sm);
+  assert.deepEqual(judged(s, top.dir, ['sm', 'b.txt']), blocked(NOT_CHANGED('sm'), NOT_CHANGED('b.txt')));
+  assert.ok(!sm.ran(), 'the submodule ran its own command');
+});
+
+test('a claim of a file inside .git stays a claim that git shows no change in', (t) => {
+  const s = setup(t);
+  const repo = planRepo(path.join(s.dir, 'plain'));
+  assert.equal(claimed(s, 'git', repo.dir, '.git/config'), 'failed', JSON.stringify(s.last()));
+});
+
+test('the run line of a report left unchecked over a filter says that cause', (t) => {
+  const s = setup(t);
+  const repo = plantNamed(planRepo(path.join(s.dir, 'named')));
+  edit(repo.dir);
+  assert.equal(attested(s, 'why', repo.dir, `${repo.dir}/a.txt`), 'could-not-check');
+  assert.equal(s.last().why, 'filter-refused');
+  assert.ok(!repo.ran(), 'the repository ran its own command');
 });

@@ -14,6 +14,7 @@ import { runGuard, ownerQuote, guardHome } from '../lib/guard-core.mjs';
 import { parse, gitArgs } from '../lib/shell-parse.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
 import { normalizePath } from '../lib/path-policy.mjs';
+import { SAFE, SAFE_ENV } from '../lib/safe-git.mjs';
 import { PROTECTED_BRANCHES, CHDIR, git, gitFolder, checkWslEnv, branchOf, approval } from '../commit-guard/commit-repo.mjs';
 
 const REASONS = {
@@ -111,7 +112,7 @@ function pushState(dir, deadline = Infinity) {
   const ask = (...args) => {
     const left = Math.floor(end - Date.now());
     if (left <= 0) throw { state: 'timeout' };
-    try { return { out: execFileSync(git, ['-C', dir, ...args], { cwd: os.tmpdir(), timeout: left, windowsHide: true, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'ignore'] }) }; } catch (e) {
+    try { return { out: execFileSync(git, [...SAFE, '-C', dir, ...args], { cwd: os.tmpdir(), timeout: left, windowsHide: true, encoding: 'utf8', env: { ...env, ...SAFE_ENV }, stdio: ['ignore', 'pipe', 'ignore'] }) }; } catch (e) {
       if (e.status === 1 && !e.signal) return { none: true, out: '' };
       throw { state: e.code === 'ETIMEDOUT' ? 'timeout' : 'git-error' };
     }
@@ -525,6 +526,7 @@ const UNREAD = {
   moved: 'this line moves the commit before it pushes it, so its suite result is not asked',
   base: 'no copy of main of that remote is here, so the files of this push cannot be read',
   git: 'git did not answer in time or answered with an error, so the suite result of this push is not asked',
+  'too-large': 'the answer of git is too large to be read, so the suite result of this push is not asked',
   error: 'the rule itself failed, so the suite result of this push is not asked',
 };
 class Unread extends Error {
@@ -624,7 +626,9 @@ function unproven(c, at, state, target, line, end, isDocsOrConfig) {
     if (!holdsSuite(commit)) continue;
     const base = resolve(`refs/remotes/${remote}/main^{commit}`);
     if (!base) throw new Unread('base');
-    const files = run('diff', '--name-only', '--no-renames', '--no-relative', '-z', base, commit, '--').split('\0').filter(Boolean);
+    // diff-tree compares two commits and reads no file of the work tree, so no filter counts. A moved submodule is named also where
+    // `.gitmodules` says to ignore it.
+    const files = run('diff-tree', '-r', '--ignore-submodules=dirty', '--name-only', '--no-renames', '--no-relative', '-z', base, commit, '--').split('\0').filter(Boolean);
     if (!files.every(isDocsOrConfig) && !proven(commit)) return commit;
   }
   return null;
@@ -656,7 +660,7 @@ function suiteReading(parsed, cwd, end, isDocsOrConfig) {
       const target = toMain(c, at);
       const commit = target && unproven(c, at, state, target, line, end, isDocsOrConfig);
       if (commit) return { commit };
-    } catch (e) { why ??= e instanceof Unread ? e.why : 'git'; }
+    } catch (e) { why ??= Object.hasOwn(UNREAD, e.why ?? '') ? e.why : 'git'; }
   }
   return why ? { why } : null;
 }

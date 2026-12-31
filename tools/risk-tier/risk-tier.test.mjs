@@ -535,3 +535,22 @@ test('boundary: on Windows a git.exe in the repository folder never runs in plac
   assert.equal(fs.existsSync(started), false, 'the planted git.exe ran');
   assert.equal(firstLine(r), `TIER low candidate ${head}`, r.stderr);
 });
+
+test('a range that moves a submodule runs no command of the repository or of the submodule', () => {
+  const { dir } = makeRepo();
+  const sm = path.join(dir, 'sm');
+  fs.renameSync(makeRepo({ 'a.txt': 'one\n' }).dir, sm);
+  write(dir, '.gitmodules', '[submodule "sm"]\n\tpath = sm\n\turl = ./sm\n');
+  const base = commit(dir, {}, 'sm');
+  commit(sm, { 'a.txt': 'two\n' });
+  const head = commit(dir, {}, 'sm two');
+  const mark = path.join(scratch, 'submodule.ran').replaceAll('\\', '/');
+  fs.writeFileSync(path.join(sm, '.git', 'info', 'attributes'), '* diff=x\n');
+  git(sm, 'config', 'diff.x.textconv', `echo ran >> '${mark}'; cat`);
+  git(dir, 'config', 'diff.submodule', 'diff');
+  git(dir, 'config', 'core.fsmonitor', `echo ran >> '${mark}'`);
+  computeTier({ repo: dir, base, head });
+  assert.ok(!fs.existsSync(mark), 'the repository ran its own command');
+  spawnSync('git', ['diff', base, head], { cwd: dir });
+  assert.ok(fs.existsSync(mark), 'the control: git alone runs it');
+});

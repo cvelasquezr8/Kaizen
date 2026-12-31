@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { FUTURE } from './schedule.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, 'liveness.mjs');
@@ -153,6 +154,146 @@ test('a hook failure number the settings order cannot map is UNKNOWN for the Kai
   }));
   assert.match(lineOf(r, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*\[command hook 9\]/);
   assert.equal(state(r, 'hook:g2'), 'UNKNOWN');
+});
+
+// A call made `ago` ms before now and the harness result of its failed hook, taken 30 s after the call. g1 is command hook 2.
+const failedHook = (id, { ago = hours(2), outcome = 'timed out', session = S, callSession = session } = {}) => [
+  use(id, 'Bash', { command: 'ls' }, ago, callSession),
+  res(id, `PreToolUse:Bash hook error: [command hook 2]: ${outcome}; blocking because onFailure is "block"`, ago - 30000, { error: true, session }),
+];
+// The run line a hook wrote `after` ms after that call. Its duration is 5 ms unless `fields` says otherwise.
+const answer = (after, { component = 'g1', id = 't1', session = S, ago = hours(2), ...fields } = {}) => ({ ...run1(component, id, ago - after, session), ...fields });
+// g2 has a run of its own, so only g1 is in question.
+const timedOut = (lines, { transcript = failedHook('t1'), guards, runs1, ...extra } = {}) => run(world({ logs: { runs: [run1('g2', 'zz', hours(2)), ...lines], runs1, guards }, transcripts: { [S]: transcript }, ...extra }));
+const ONE_LATE = '1 time-out answered in time, counted late by the harness';
+const onThe = (ago) => dateOf(ago - 30000); // a failure is dated by its result
+const stillTimedOut = (ago = hours(2)) => `BROKEN liveness-hook:g1: "[command hook 2]: timed out" on ${onThe(ago)} (owner: none)`;
+// The time-out is no failure of g1: it is live, and the call is counted in its line and in the summary.
+const assertLate = (r, after) => {
+  assert.equal(lineOf(r, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(hours(2) - after)}); ${ONE_LATE}`);
+  assert.match(r.summary, /, 1 time-out answered in time, counted late by the harness \(\d+ ms\)$/);
+  assert.equal(r.counts.broken, 0);
+  assert.equal(r.ok, true);
+};
+const assertBroken = (r, line = stillTimedOut()) => {
+  assert.equal(lineOf(r, 'hook:g1'), line);
+  assert.doesNotMatch(r.summary, /counted late/);
+  assert.equal(r.ok, false);
+};
+// The same with memcheck-hook as the hook that the error names: its run lines carry what became of the call in the queue.
+const memcheckLine = (after, queue) => answer(after, { component: 'memcheck-hook', queue });
+const timedOutMemcheck = (lines) => timedOut(lines, { comps: ['hook:memcheck-hook', 'hook:g2'], pre: [['memcheck-hook', 'Bash'], ['g2', 'Read']], triggers: MAP({ 'hook:memcheck-hook': MAP()['hook:g1'] }) });
+
+test('late result: a time-out the hook had answered is no failure and is counted in the line and the summary', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  // One result number names another hook under each profile's settings: the call counts once for each of the two.
+  const w = world({ logs: { runs: [run1('g2', 'zz', hours(2)), answer(3000)] }, transcripts: { [S]: failedHook('t1') } });
+  const worker = path.join(w.home, '.claude-worker');
+  const command = (name) => ({ type: 'command', command: KAIZEN_CMD(w.home, name) });
+  put(path.join(worker, 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'rtk hook claude' }] }, { matcher: 'Read', hooks: [command('g2')] }, { matcher: 'Bash|PowerShell', hooks: [command('g1')] }] } }));
+  put(path.join(worker, 'projects', 'p', `${S}.jsonl`), jsonl(failedHook('t1')));
+  put(path.join(worker, 'kaizen', 'logs', 'runs.jsonl'), jsonl([answer(4000, { component: 'g2' })]));
+  const both = await run(w);
+  for (const id of ['hook:g1', 'hook:g2']) assert.match(lineOf(both, id), new RegExp(`^OK liveness-${id}: live \\(last [\\d-]+\\); ${ONE_LATE}$`));
+  assert.match(both.summary, /, 2 time-outs answered in time, counted late by the harness, 2 profiles read \(\d+ ms\)$/);
+});
+
+test('late result: a run line at the call or exactly 15.0 s after it counts', async () => {
+  assertLate(await timedOut([answer(0)]), 0);
+  assertLate(await timedOut([answer(15000)]), 15000);
+  // Every hook of the call has one line, each at most 15.0 s after it with a duration of at most 15 s.
+  assertLate(await timedOut([answer(15000, { ms: 15000 }), answer(0, { component: 'g2', ms: 15000 })]), 15000);
+});
+
+test('late result: a run line 15.1 s after the call, or before it, does not count', async () => {
+  assertLate(await timedOut([answer(15000)]), 15000);
+  for (const after of [15100, 15001, -1]) assertBroken(await timedOut([answer(after)]));
+});
+
+test('late result: a run line of another guard does not count', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  assertBroken(await timedOut([answer(3000, { component: 'g2' })]));
+});
+
+test('late result: a run line of another call or of another session does not count', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  assertBroken(await timedOut([answer(3000, { id: 't0' })]));
+  assertBroken(await timedOut([answer(3000, { session: 's2' })]));
+});
+
+test('late result: with no run line, no call in the transcript or no readable run log the time-out stays a failure', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  assertBroken(await timedOut([]));
+  // The result belongs to this session and its call to another, so when this session's call was made is not known.
+  assertBroken(await timedOut([answer(3000)], { transcript: failedHook('t1', { callSession: 's0' }) }));
+  // A torn run log proves no answer. The class keeps the failure in sight: without it the line is UNKNOWN.
+  const torn = [answer(3000), '{not json'];
+  assertBroken(await timedOut(torn, { triggers: MAP({ 'hook:g1': { trigger: 'tool_use:settings', evidence: 'runs', maxAgeDays: 7, class: 'idle-by-design', reason: 'needed only here' } }) }));
+  const plain = await timedOut(torn);
+  assert.match(lineOf(plain, 'hook:g1'), /^UNKNOWN liveness-hook:g1: .*runs\.jsonl line 3 is malformed/);
+  assert.doesNotMatch([...plain.lines, plain.summary].join('\n'), /counted late/);
+  // memcheck-hook writes a line before it waits its turn. Its line with the outcome of the call is an answer.
+  for (const queue of ['admitted', 'denied', 'denied-elsewhere', 'open']) {
+    const r = await timedOutMemcheck([memcheckLine(100, 'waiting'), memcheckLine(3000, queue)]);
+    assert.match(lineOf(r, 'hook:memcheck-hook'), new RegExp(`^OK liveness-hook:memcheck-hook: live \\(last [\\d-]+\\); ${ONE_LATE}$`), queue);
+    assert.equal(r.ok, true);
+  }
+  // A line that is no answer neither counts as a second line of its hook nor makes the call late.
+  assertLate(await timedOut([answer(3000), memcheckLine(20000, 'released')]), 3000);
+});
+
+test('late result: a guard-budget deny of the answered call keeps the guard BROKEN', async () => {
+  assertLate(await timedOut([answer(12000)]), 12000);
+  const deny = { time: iso(hours(2) - 12000), session: S, caller: 'main', guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'g1 could not finish in 12000 ms' };
+  const r = await timedOut([answer(12000)], { guards: [deny] });
+  assert.equal(lineOf(r, 'hook:g1'), `BROKEN liveness-hook:g1: guard-budget deny: "${deny.reason}" on ${dateOf(hours(2) - 12000)}; ${ONE_LATE} (owner: none)`);
+});
+
+test('late result: a hook that failed instead of timing out stays a failure', async () => {
+  assertLate(await timedOut([answer(3000)]), 3000);
+  assertBroken(await timedOut([answer(3000)], { transcript: failedHook('t1', { outcome: 'failed' }) }), `BROKEN liveness-hook:g1: "[command hook 2]: failed" on ${onThe(hours(2))} (owner: none)`);
+});
+
+test('late result: beside a real time-out the line names the real one and the late one is only counted apart', async () => {
+  // The late call is the newer of the two, so a line that counted it would name its day and add "+1 more".
+  const transcript = [...failedHook('t2', { ago: days(2) }), ...failedHook('t1')];
+  const r = await timedOut([answer(3000)], { transcript });
+  assert.equal(lineOf(r, 'hook:g1'), `BROKEN liveness-hook:g1: "[command hook 2]: timed out" on ${onThe(days(2))}; ${ONE_LATE} (owner: none)`);
+  assert.match(r.summary, /, 1 broken, .*, 1 time-out answered in time, counted late by the harness \(\d+ ms\)$/);
+  // An exception hides the failure, never the count.
+  const excepted = await timedOut([answer(3000)], { transcript, exceptions: [{ component: 'hook:g1', owner: 'The owner wrote "fine for now"', expires: dateOf(-days(2)) }] });
+  assert.equal(lineOf(excepted, 'hook:g1'), `EXCEPTION liveness-hook:g1: until ${dateOf(-days(2))}, "fine for now"; ${ONE_LATE} (owner: none)`);
+});
+
+test('late result: every hook of the call must have answered in time, else the time-out stays a failure', async () => {
+  // The number is read with the settings of today. After a change of the hook order it can name g1 while the hook that hung
+  // was g2, whose line then shows that it ran past the limit.
+  assertBroken(await timedOut([answer(3000), answer(20000, { component: 'g2', ms: 20000 })]));
+  // So does a line written too late by any other hook of the call, whatever its duration says and in either run log.
+  assertBroken(await timedOut([answer(3000), answer(20000, { component: 'memcheck-hook', queue: 'admitted' })]));
+  assertBroken(await timedOut([answer(3000)], { runs1: [answer(20000, { component: 'g2' })] }));
+  // After a clock set back a line written far past the limit can look early, but its duration comes from a clock that a
+  // change of the date does not move. With no usable duration the line proves nothing.
+  for (const ms of [18000, 15001, undefined, null, -1, '5']) assertBroken(await timedOut([answer(3000, { ms })]));
+  // A call with no id cannot be told from another.
+  for (const id of [null, '']) assertBroken(await timedOut([answer(3000, { id })], { transcript: failedHook(id) }));
+  // The hooks can run twice for one call, and the lines of one run say nothing of the other.
+  assertBroken(await timedOut([answer(3000), answer(4000)]));
+  assertBroken(await timedOut([answer(3000), answer(2000, { component: 'g2' }), answer(4000, { component: 'g2' })]));
+  // memcheck-hook writes a line before it waits its turn, and lines for the leases it gives back: none of them is an answer.
+  for (const queue of ['waiting', 'released', 'release-failed']) {
+    const r = await timedOutMemcheck([memcheckLine(100, queue)]);
+    assert.match(lineOf(r, 'hook:memcheck-hook'), /^BROKEN liveness-hook:memcheck-hook: "\[command hook 2\]: timed out" on /, queue);
+    assert.doesNotMatch(r.summary, /counted late/);
+  }
+  // A line older than the window is skipped unread, but not one of a timed-out call: a clock set back can date the line of
+  // the hung hook before a call that is still inside the window.
+  const ago = days(7) - 60000;
+  const transcript = failedHook('t1', { ago });
+  const lines = [run1('g2', 'ancient', days(8)), answer(3000, { ago })];
+  const without = await timedOut(lines, { transcript });
+  assert.equal(lineOf(without, 'hook:g1'), `OK liveness-hook:g1: live (last ${dateOf(ago - 3000)}); ${ONE_LATE}`);
+  assertBroken(await timedOut([...lines, answer(-120000, { component: 'g2', ago })], { transcript }), stillTimedOut(ago));
 });
 
 test('unreadable settings.json makes the settings-matched guards UNKNOWN', async () => {
@@ -533,6 +674,37 @@ test('ledger:close with ledger:audit: each closed task needs an audit row with i
   assert.equal(state(ok, 'tool:metrics'), 'OK');
   const missing = await run(world({ comps, triggers, items: { 'item-a': [CLOSE('x', hours(3)), CLOSE('y', hours(2)), audit('x', hours(1))] } }));
   assert.match(lineOf(missing, 'tool:metrics'), new RegExp(`^DORMANT liveness-tool:metrics: trigger y at ${dateOf(hours(2))} has no run`));
+});
+
+// Task ids repeat from one item to the next, so a close is answered only by an audit row of its own item.
+const AUDIT = (task, ago) => ({ kind: 'audit', time: iso(ago), task });
+const paired = async (items) => lineOf(await run(world({ comps: ['tool:metrics'], triggers: { 'tool:metrics': { trigger: 'ledger:close', evidence: 'ledger:audit', maxAgeDays: 7 } }, items })), 'tool:metrics');
+const pairedLive = (ago) => `OK liveness-tool:metrics: live (last ${dateOf(ago)})`;
+const unpaired = (ago, item) => `DORMANT liveness-tool:metrics: trigger x at ${dateOf(ago)} has no run (item ${item}) (owner: none)`;
+
+test('ledger pairing: the same id closed in two items, each with its audit row, is live', async () => {
+  const line = await paired({ 'item-a': [CLOSE('x', days(3)), AUDIT('x', days(3))], 'item-b': [CLOSE('x', days(1)), AUDIT('x', days(1))] });
+  assert.equal(line, pairedLive(days(1)));
+});
+
+test('ledger pairing: only the item that closed last has its audit row, the other close is named', async () => {
+  const line = await paired({ 'item-a': [CLOSE('x', days(3))], 'item-b': [CLOSE('x', days(1)), AUDIT('x', days(1))] });
+  assert.equal(line, unpaired(days(3), 'item-a'));
+});
+
+test('ledger pairing: only the item that closed first has its audit row, the last close is named', async () => {
+  const line = await paired({ 'item-a': [CLOSE('x', days(3)), AUDIT('x', days(3))], 'item-b': [CLOSE('x', days(1))] });
+  assert.equal(line, unpaired(days(1), 'item-b'));
+});
+
+test('ledger pairing: an audit row older than the window covers a close inside it', async () => {
+  const line = await paired({ 'item-a': [AUDIT('x', days(10)), CLOSE('x', days(1))] });
+  assert.equal(line, pairedLive(days(10)));
+});
+
+test('ledger pairing: an audit row of another item, older than the window, covers nothing', async () => {
+  const line = await paired({ 'item-a': [CLOSE('x', days(1))], 'item-b': [AUDIT('x', days(10))] });
+  assert.equal(line, unpaired(days(1), 'item-a'));
 });
 
 test('a failed transcript scan makes the self-evidence components UNKNOWN, not live', async () => {
@@ -1661,4 +1833,192 @@ test('the shipped map marks exactly the on-demand components idle by design, eac
     assert.equal(s.class, 'idle-by-design', id);
     assert.match(s.reason ?? '', /^needed only [^\r\n]+$/, id);
   }
+});
+
+// A session writes its heartbeat when it starts and can be prompted days later, so the window can leave the prompt inside
+// and the heartbeat of the same session just outside.
+const BEAT_COMPS = ['mod:item-tasks'];
+const BEAT_MAP = { 'mod:item-tasks': { trigger: 'session', evidence: 'mod-heartbeat', maxAgeDays: 7 } };
+const JUST_OUTSIDE = days(7) + hours(5);
+const beatAsked = (session, ago = hours(3)) => [{ type: 'user', sessionId: session, timestamp: iso(ago), uuid: `p-${session}`, message: { role: 'user', content: 'hello' } }];
+const beats = (entries) => ({ 'item-tasks_inline-abc.json': Object.fromEntries(entries.map(([session, ago]) => [`heartbeat:${session}`, { time: iso(ago) }])) });
+const beatWorld = (transcripts, entries) => world({ comps: BEAT_COMPS, triggers: BEAT_MAP, transcripts, store: beats(entries) });
+const beatRun = (transcripts, entries) => run(beatWorld(transcripts, entries));
+const beatLive = (ago) => `OK liveness-mod:item-tasks: live (last ${dateOf(ago)})`;
+const beatMissing = (session) => `DORMANT liveness-mod:item-tasks: trigger ${session} at ${dateOf(hours(3))} has no run (owner: none)`;
+// The control of the negative cases: the same kind of heartbeat does cover its own session.
+const assertOwnCovers = async () => {
+  const r = await beatRun({ sa: beatAsked('sa') }, [['sa', JUST_OUTSIDE]]);
+  assert.equal(lineOf(r, 'mod:item-tasks'), beatLive(JUST_OUTSIDE));
+  assert.equal(r.ok, true);
+};
+
+test('own heartbeat: one older than the window covers a prompt of the same session inside it', async () => {
+  await assertOwnCovers();
+  const old = await beatRun({ sa: beatAsked('sa') }, [['sa', days(30)]]);
+  assert.equal(lineOf(old, 'mod:item-tasks'), beatLive(days(30)));
+  // With a heartbeat in the window, that one is still the last run.
+  const both = await beatRun({ sa: beatAsked('sa'), sb: beatAsked('sb') }, [['sa', JUST_OUTSIDE], ['sb', hours(3)]]);
+  assert.equal(lineOf(both, 'mod:item-tasks'), beatLive(hours(3)));
+});
+
+test('own heartbeat: that of another session covers nothing, old or new, and the session is named', async () => {
+  await assertOwnCovers();
+  for (const ago of [JUST_OUTSIDE, hours(3)]) {
+    const r = await beatRun({ sb: beatAsked('sb') }, [['sa', ago]]);
+    assert.equal(lineOf(r, 'mod:item-tasks'), beatMissing('sb'));
+    assert.equal(r.ok, false);
+  }
+  const beside = await beatRun({ sa: beatAsked('sa'), sb: beatAsked('sb') }, [['sa', JUST_OUTSIDE]]);
+  assert.equal(lineOf(beside, 'mod:item-tasks'), beatMissing('sb'));
+});
+
+test('own heartbeat: a prompted session with none at all is DORMANT and named', async () => {
+  await assertOwnCovers();
+  const r = await beatRun({ sa: beatAsked('sa') }, []);
+  assert.equal(lineOf(r, 'mod:item-tasks'), beatMissing('sa'));
+  assert.equal(r.counts.dormant, 1);
+});
+
+test('own heartbeat: with no prompt in the window an older one is no trigger and makes nothing live', async () => {
+  await assertOwnCovers();
+  for (const transcripts of [{}, { sa: beatAsked('sa', JUST_OUTSIDE) }]) {
+    const r = await beatRun(transcripts, [['sa', JUST_OUTSIDE]]);
+    assert.equal(lineOf(r, 'mod:item-tasks'), 'DORMANT liveness-mod:item-tasks: trigger not yet met and no run in the last 7 days (last: none) (owner: none)');
+  }
+});
+
+test('own heartbeat: a session of the worker profile is covered by its own older heartbeat there', async () => {
+  const both = (entries) => {
+    const w = beatWorld({ sa: beatAsked('sa') }, [['sa', JUST_OUTSIDE]]);
+    const worker = path.join(w.home, '.claude-worker');
+    put(path.join(worker, 'projects', 'p', 'sw.jsonl'), jsonl(beatAsked('sw')));
+    for (const [file, obj] of Object.entries(beats(entries))) put(path.join(worker, 'plugins', 'store', file), JSON.stringify(obj));
+    return run(w);
+  };
+  const covered = await both([['sw', JUST_OUTSIDE]]);
+  assert.equal(lineOf(covered, 'mod:item-tasks'), beatLive(JUST_OUTSIDE));
+  assert.match(covered.summary, /, 2 profiles read /);
+  assert.equal(lineOf(await both([]), 'mod:item-tasks'), beatMissing('sw'));
+});
+
+// The daily runner starts some components itself, so no session ever types that run: the runner's line in the run log
+// names each job it ran and how the job ended.
+const JOB_COMPS = ['check:doctor', 'tool:engram-backup'];
+const JOB_MAP = (doctor = {}) => ({
+  'check:doctor': { trigger: 'none', evidence: 'scan:run', maxAgeDays: 7, jobs: ['F67'], ...doctor },
+  'tool:engram-backup': { trigger: 'none', evidence: 'scan:run', maxAgeDays: 7, jobs: ['F63'] },
+});
+const daily = (ago, jobs) => ({ time: iso(ago), session: '', component: 'daily', toolUseId: null, ms: 40, verdict: 'ok', ...(jobs && { jobs: jobs.map(([id, status]) => ({ id, status, ms: 30 })) }) });
+const doctorTyped = (ago) => ({ [S]: [use('d1', 'Bash', { command: 'node D:/K/checks/doctor.mjs' }, ago), res('d1', 'ok', ago - 1000)] });
+const jobWorld = ({ runs = [], transcripts = {}, triggers = JOB_MAP() } = {}) => world({ comps: JOB_COMPS, triggers, logs: { runs }, transcripts });
+const jobRun = (o) => run(jobWorld(o));
+const liveAt = (id, ago) => `OK liveness-${id}: live (last ${dateOf(ago)})`;
+const neverRan = (id) => `DORMANT liveness-${id}: trigger not yet met and no run in the last 7 days (last: none) (owner: none)`;
+const assertNeverRan = (r) => { for (const id of JOB_COMPS) assert.equal(lineOf(r, id), neverRan(id)); };
+// The control of the cases that must count nothing: a job that ended is a run.
+const assertJobCounts = async () => {
+  const r = await jobRun({ runs: [daily(days(2), [['F63', 'ok'], ['F67', 'ok']])] });
+  for (const id of JOB_COMPS) assert.equal(lineOf(r, id), liveAt(id, days(2)));
+  assert.equal(r.ok, true);
+};
+
+test('daily job: an ended job counts, ok and found, and the newest of job and typed run is the last run', async () => {
+  await assertJobCounts();
+  const found = await jobRun({ runs: [daily(days(2), [['F63', 'found'], ['F67', 'found']])] });
+  for (const id of JOB_COMPS) assert.equal(lineOf(found, id), liveAt(id, days(2)));
+  const jobNewer = await jobRun({ runs: [daily(days(1), [['F67', 'ok']])], transcripts: doctorTyped(days(3)) });
+  assert.equal(lineOf(jobNewer, 'check:doctor'), liveAt('check:doctor', days(1)));
+  const typedNewer = await jobRun({ runs: [daily(days(3), [['F67', 'ok']])], transcripts: doctorTyped(days(1)) });
+  assert.equal(lineOf(typedNewer, 'check:doctor'), liveAt('check:doctor', days(1)));
+  const worker = await run(addWorker(jobWorld(), { logs: { runs: [daily(days(2), [['F67', 'ok']])] } }));
+  assert.equal(lineOf(worker, 'check:doctor'), liveAt('check:doctor', days(2)));
+});
+
+test('daily job: a run typed in a session still counts beside the named job', async () => {
+  await assertJobCounts();
+  const r = await jobRun({ runs: [daily(days(1), [['F67', 'failed']])], transcripts: doctorTyped(days(2)) });
+  assert.equal(lineOf(r, 'check:doctor'), liveAt('check:doctor', days(2)));
+});
+
+test('daily job: a failed job, another job, a line with no jobs and a job older than the window are no run', async () => {
+  await assertJobCounts();
+  assertNeverRan(await jobRun({ runs: [daily(days(1), [['F63', 'failed'], ['F67', 'failed']])] }));
+  assertNeverRan(await jobRun({ runs: [daily(days(1), [['F68', 'ok']]), daily(days(1), []), daily(days(1))] }));
+  assertNeverRan(await jobRun({ runs: [{ ...daily(days(1), [['F63', 'ok'], ['F67', 'ok']]), component: 'turns' }] }));
+  assertNeverRan(await jobRun({ runs: [daily(days(10), [['F63', 'ok'], ['F67', 'ok']])] }));
+  const other = await jobRun({ runs: [daily(days(1), [['F63', 'ok']])] });
+  assert.equal(lineOf(other, 'check:doctor'), neverRan('check:doctor'));
+});
+
+test('daily job: a result an install wrote, with no job in the run log, is no run', async () => {
+  await assertJobCounts();
+  const w = jobWorld();
+  for (const id of ['F63', 'F67']) put(path.join(w.home, '.claude', 'kaizen', 'state', 'schedule', `${id}.json`), JSON.stringify({ schema: 1, id, status: 'ok', at: iso(hours(2)), summary: 'installed', named: [], artifact: null }));
+  assertNeverRan(await run(w));
+});
+
+test('daily job: an unknown job name or a value that is no list of names is UNKNOWN, and the shipped names exist', async () => {
+  await assertJobCounts();
+  const runs = [daily(days(2), [['F67', 'ok']])];
+  for (const jobs of [['F67', 'F999'], 'F67', [67], { F67: true }, null]) {
+    const r = await jobRun({ runs, triggers: JOB_MAP({ jobs }) });
+    assert.equal(state(r, 'check:doctor'), 'UNKNOWN', JSON.stringify(jobs));
+    assert.equal(r.ok, false);
+  }
+  const unknown = await jobRun({ runs, triggers: JOB_MAP({ jobs: ['F999'] }) });
+  assert.match(lineOf(unknown, 'check:doctor'), /F999.*checks\/schedule\.json/);
+  const table = JSON.parse(fs.readFileSync(path.join(HERE, 'schedule.json'), 'utf8'));
+  const named = Object.entries(shipped()).filter(([, s]) => s.jobs !== undefined);
+  assert.deepEqual(named.map(([id, s]) => [id, s.jobs]), [['check:doctor', ['F67']], ['tool:engram-backup', ['F63']]]);
+  for (const [, s] of named) for (const job of s.jobs) assert.ok(Object.hasOwn(table, job), job);
+});
+
+// A time further ahead than the scheduler allows for was not written by a clock that can be compared with this one.
+const AHEAD = -days(1);
+
+test('daily job: a job line dated in the future is no run, one within the clock allowance is', async () => {
+  await assertJobCounts();
+  assertNeverRan(await jobRun({ runs: [daily(AHEAD, [['F63', 'ok'], ['F67', 'ok']])] }));
+  assertNeverRan(await jobRun({ runs: [daily(-FUTURE - 1000, [['F63', 'ok'], ['F67', 'ok']])] }));
+  const beside = await jobRun({ runs: [daily(days(2), [['F67', 'ok']]), daily(AHEAD, [['F67', 'ok']])] });
+  assert.equal(lineOf(beside, 'check:doctor'), liveAt('check:doctor', days(2)));
+  const skewed = await jobRun({ runs: [daily(-FUTURE, [['F67', 'ok']])] });
+  assert.equal(lineOf(skewed, 'check:doctor'), liveAt('check:doctor', -FUTURE));
+});
+
+test('own heartbeat: a prompt dated in the future wakes no expired heartbeat and loses no fresh one', async () => {
+  await assertOwnCovers();
+  const ahead = { sa: beatAsked('sa', AHEAD) };
+  const expired = await beatRun(ahead, [['sa', days(30)]]);
+  assert.equal(lineOf(expired, 'mod:item-tasks'), `DORMANT liveness-mod:item-tasks: trigger sa at ${dateOf(AHEAD)} has no run (owner: none)`);
+  const fresh = await beatRun(ahead, [['sa', hours(3)]]);
+  assert.equal(lineOf(fresh, 'mod:item-tasks'), beatLive(hours(3)));
+  const skewed = await beatRun({ sa: beatAsked('sa', -FUTURE) }, [['sa', days(30)]]);
+  assert.equal(lineOf(skewed, 'mod:item-tasks'), beatLive(days(30)));
+});
+
+test('daily job: a read failure does not hide a wrong job name of an idle-by-design entry', async () => {
+  await assertJobCounts();
+  const doctorLine = async (jobs) => {
+    const w = jobWorld({ triggers: JOB_MAP({ class: 'idle-by-design', reason: 'only when asked', jobs }) });
+    unreadableProjects(w);
+    return lineOf(await run(w), 'check:doctor');
+  };
+  assert.equal(await doctorLine(['F67']), 'IDLE-BY-DESIGN liveness-check:doctor: only when asked');
+  assert.match(await doctorLine(['F999']), /^UNKNOWN liveness-check:doctor: job "F999" is not in checks\/schedule\.json/);
+});
+
+test('daily job: a line break in a job name is escaped, so the report line stays one line', async () => {
+  await assertJobCounts();
+  const r = await jobRun({ triggers: JOB_MAP({ jobs: ['F9\r\n9'] }) });
+  assert.equal(lineOf(r, 'check:doctor'), 'UNKNOWN liveness-check:doctor: job "F9\\r\\n9" is not in checks/schedule.json (owner: none)');
+});
+
+test('daily job: an ended job does not hide a recorded failure of a hook', async () => {
+  const triggers = MAP({ 'hook:g1': { trigger: 'none', evidence: 'runs', maxAgeDays: 7, jobs: ['F67'] } });
+  const hookLine = async (logs) => lineOf(await run(world({ comps: ['hook:g1'], triggers, logs: { runs: [daily(days(2), [['F67', 'ok']])], ...logs } })), 'hook:g1');
+  assert.equal(await hookLine({}), liveAt('hook:g1', days(2)));
+  const deny = { time: iso(hours(2)), session: S, guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'over budget' };
+  assert.equal(await hookLine({ guards: [deny] }), `BROKEN liveness-hook:g1: guard-budget deny: "over budget" on ${dateOf(hours(2))} (owner: none)`);
 });

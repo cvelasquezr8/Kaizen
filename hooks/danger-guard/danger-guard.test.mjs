@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from '../lib/shell-parse.mjs';
+import { control, edit, makeRepo, nestedBare, plant, plantNamed, LFS_MISSING, lfsRepo } from '../worker-report/fixtures/planted.mjs';
 
 const guard = fileURLToPath(new URL('./danger-guard.mjs', import.meta.url));
 const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
@@ -1925,4 +1926,59 @@ test('the body of `function name { ... }` is read: a push or delete in it is fou
     const r = await send(command);
     assert.deepEqual([r.status, r.decision, r.log.map((l) => l.rule)], [0, null, []], command);
   }
+});
+
+// ---- the commands a repository configures ----
+// A scratch folder with a repository of its own, outside the scratchpad and the temp folder, and a scratch user home for the guard.
+const planted = (make) => {
+  const at = fs.mkdtempSync(path.join(root, 'planted-'));
+  return { repo: make(makeRepo(`${fwd(at)}/repo`)), env: { HOME: at, USERPROFILE: at } };
+};
+const logged = (r) => r.log.map((l) => [l.rule, l.verdict]);
+
+test('a delete in a repository that configures commands runs none of them, nor does one in the bare folder a clone carries', async () => {
+  const { repo, env } = planted(plant);
+  edit(repo.dir);
+  repo.ran();
+  const r = await send('rm b.txt', { cwd: repo.dir, env });
+  assert.deepEqual([r.status, r.stdout, logged(r)], [0, '', [['delete-recoverable', 'info']]], r.stderr);
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
+  const nested = nestedBare(fs.mkdtempSync(path.join(root, 'nested-')));
+  edit(nested.lib);
+  nested.ran();
+  // git does not read that folder as a repository, so nothing there can be restored
+  assert.equal(problem(await send('rm b.txt', { cwd: nested.lib, env }), 'deny', 'delete-unrecoverable'), '');
+  assert.ok(!nested.ran(), 'the bare folder of the clone ran its command');
+  control(nested, nested.lib);
+});
+
+test('a filter that cannot be turned off never makes a delete recoverable: the guard ends with the error that names it', async () => {
+  const { repo, env } = planted(plantNamed);
+  edit(repo.dir);
+  repo.ran();
+  for (const command of ['rm a.txt', 'rm b.txt']) {
+    const r = await send(command, { cwd: repo.dir, env });
+    assert.deepEqual([r.status, r.stdout, logged(r)], [1, '', []], command);
+    assert.match(r.stderr, /git status failed: fatal: the filter "a=b" of this repository cannot be turned off/, command);
+  }
+  assert.ok(!repo.ran(), 'the repository ran its own command');
+  control(repo);
+});
+
+test('after a delete in an ordinary Git LFS repository the work tree is as it was', { skip: LFS_MISSING }, async () => {
+  const repo = lfsRepo(fs.mkdtempSync(path.join(root, 'lfs-')));
+  const before = repo.tree();
+  assert.equal(problem(await send('rm x.bin', { cwd: repo.dir, env: repo.env }), 'deny', 'delete-unrecoverable'), '');
+  assert.deepEqual(repo.tree(), before);
+});
+
+test('a delete of several files of one folder asks git about its filters once', async () => {
+  const { repo, env } = planted((made) => made);
+  const trace = path.join(path.dirname(repo.dir), 'trace.jsonl');
+  const r = await send('rm a.txt b.txt', { cwd: repo.dir, env: { ...env, GIT_TRACE2_EVENT: fwd(trace) } });
+  assert.deepEqual([r.status, r.stdout], [0, ''], r.stderr);
+  const started = fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === 'start').map((e) => e.argv);
+  assert.equal(started.filter((argv) => argv.includes('status')).length, 2, 'one status for each file');
+  assert.equal(started.filter((argv) => argv.includes('config')).length, 1);
 });

@@ -19,7 +19,7 @@ import { tokenClass } from '../lib/token-shapes.mjs';
 import { certainCommitDir, inTemp } from '../lib/scratch.mjs';
 import { workerPane, workerCheck, workerFinding } from '../lib/worker-role.mjs';
 import { isWorkerBrief, readSession } from '../lib/lane.mjs';
-import { PROTECTED_BRANCHES, CHDIR, refusal, inWsl, git, gitFolder, checkWslEnv, gitArgs, branchOf, approval } from './commit-repo.mjs';
+import { PROTECTED_BRANCHES, CHDIR, refusal, inWsl, git, gitFolder, checkWslEnv, gitArgs, branchOf, approval, STAGE_FIRST } from './commit-repo.mjs';
 
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
@@ -387,9 +387,11 @@ function analyze(ctx) {
     const scopes = [['--cached'], ...(o.all || o.paths.length ? [[]] : [])];
     const names = [];
     const lines = [];
+    let stageFirst = '';
     for (const scope of scopes) {
       const only = !scope.length && !o.all ? ['--', ...o.paths] : [];
-      const out = run(['diff', ...scope, '--no-ext-diff', '--no-textconv', '-U0', '--raw', '-z', '--patch', '--diff-filter=d', ...only]).stdout;
+      const { stdout: out, off } = run(['diff', ...scope, '--no-ext-diff', '--no-textconv', '-U0', '--raw', '-z', '--patch', '--diff-filter=d', ...only]);
+      if (off) stageFirst = ` ${STAGE_FIRST}.`;
       const cut = out.indexOf('\0\0');
       const fields = (cut < 0 ? out : out.slice(0, cut)).split('\0');
       for (let k = 0; k < fields.length; k++) {
@@ -405,9 +407,9 @@ function analyze(ctx) {
     }
     if (names.some((n) => sensitiveKind(n, { cwd: top }))) add('staged-sensitive', 'deny', 'The commit includes a sensitive file (environment file, key, credential or SSH folder).', 'unstage it with git restore --staged <file> and keep secrets out of git.');
     const added = lines.join('\n');
-    if (DIFF_ID_PATTERNS.some((re) => re.test(added))) fail('diff-internal-id', 'A line the commit adds holds an internal id or a private note path.', 'remove the id or path from the added lines.');
+    if (DIFF_ID_PATTERNS.some((re) => re.test(added))) fail('diff-internal-id', 'A line the commit adds holds an internal id or a private note path.', `remove the id or path from the added lines.${stageFirst}`);
     const cls = tokenClass(added);
-    if (cls) add('diff-secret-token', 'deny', 'A line the commit adds holds a token-shaped secret.', 'remove the secret from the added lines and rotate it if it was real.', { tokenClass: cls });
+    if (cls) add('diff-secret-token', 'deny', 'A line the commit adds holds a token-shaped secret.', `remove the secret from the added lines and rotate it if it was real.${stageFirst}`, { tokenClass: cls });
 
     commits.push({
       top, dir, wsl, env, prefix: c.env, config: identityConfig(c.argv, c.argv.length - rest.length - 1),
