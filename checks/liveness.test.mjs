@@ -1825,7 +1825,7 @@ test('the shipped skill-eval entry is idle by design until the tool runs', async
   assert.equal(state(await evaluation({ [S]: used }), id), 'OK');
 });
 
-const EARLIER_ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback', 'tool:skill-eval'];
+const EARLIER_ON_DEMAND = ['agent:qa-runner', 'skill:backend-check', 'skill:chained-pr', 'skill:coordinador', 'skill:decision-challenge', 'skill:frontend-check', 'skill:judgment-day', 'tool:brain-impact', 'tool:factory-report', 'tool:judge', 'tool:memory-fallback', 'tool:skill-eval'];
 // Their occasion is rare (a hub mode that is ordered, a view of hub panes, a Codex account to look at, a skill from
 // outside), so a week without one says nothing about whether they work.
 const RARE_OCCASION = ['skill:hub-orquestador', 'skill:hub-paralelo', 'tool:codex-account', 'tool:hub-viewer', 'tool:skill-scan'];

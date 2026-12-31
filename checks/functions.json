@@ -1087,6 +1087,7 @@
     "skill:frontend-check": "review of an interface; only when the owner asks for it",
     "skill:chained-pr": "only when the owner splits a large change into several pull requests",
     "skill:writing-for-agents": "writing rules for skills and agent instructions; only when one is edited",
-    "tool:function-tests": "runs the three cases of each function; by hand, at the review of a wave and when a hook of the wave changes"
+    "tool:function-tests": "runs the three cases of each function; by hand, at the review of a wave and when a hook of the wave changes",
+    "tool:brain-impact": "asks a code impact map what a change touches and compares it with a plan; only with a map configured"
   }
 }
