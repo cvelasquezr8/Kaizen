@@ -4,7 +4,6 @@
 // Items are the direct child folders of KAIZEN_ITEMS_ROOT named `NNN - Name`; with the variable unset or the folder
 // missing the hook stays silent. Any error goes to stderr and the exit code stays 0.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -172,9 +171,8 @@ async function main() {
     return;
   }
 
-  const statePath = sid
-    ? path.join(os.tmpdir(), 'claude-item-context', String(sid).replace(/[^\w-]/g, '_') + '.json')
-    : null;
+  // A guard reads this file, so its path comes from the library. Imported on demand: a missing module is one stderr line.
+  const statePath = sid ? (await import('../lib/session-items.mjs')).sessionStateFile(sid) : null;
   let state = {};
   if (statePath) {
     try {

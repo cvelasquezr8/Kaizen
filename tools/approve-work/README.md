@@ -25,6 +25,8 @@ Another tool imports the module, which then runs no command: `add({ repo, wsl, a
 
 ## The record of a plan
 
+Which form `--plan` takes: an Item approves its plan file, a Change a title, and a Change opened inside a session of an item approves the plan file of that item (`method/lanes.md`). A commit of a session that named an item, under an approval that is only a title, is recorded by `commit-guard` (rule `title-approval`).
+
 When `--plan` names a file (a relative path is read from the current folder), the entry keeps its absolute path with `/`. The entry is written first, except when a rule in enforce is asked (The rules of a plan); after it `add` writes `<plan name without .md>.approval.json` beside the plan, and the command prints `record: <path>`. A title gets no record; a value that ends in `.md` and is no file is said on stderr and taken as a title; a plan with no task table is said too and gets none.
 
 `{ plan, digest, approved, quote, gate, estimate, waves }`, `mode` when one is kept, and `missing` when a rule of the plan found something:

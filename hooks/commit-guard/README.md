@@ -18,6 +18,7 @@ Each rule name is also the name a hatch uses, on the first line, main thread onl
 | `staged-sensitive` | a sensitive file name (path-policy) among the files the commit includes; templates such as `.env.example` pass and so do deletions |
 | `protected-branch` | a commit on `main`, `master`, `developer` or `develop` |
 | `unapproved-work` | main thread only: the repository or branch is not in `approved-work.json`, the entry expired, the file is missing, or HEAD is detached. The hatch reason must quote the owner in double quotes |
+| `title-approval` | records first, in log mode until its own entry says `enforce`: a commit of the main thread whose live approval holds no plan file, only a title, in a session that has named a work item. See "The title rule" |
 | `unreadable-message` | `ask`, not deny: the message comes from `$(command)`, a variable, `-F -` without a heredoc, or a file that cannot be read. A single-quoted message is plain text (`-m 'fix: quote `npm ci` in docs'`), so it is read |
 | `missing-folder` | `ask`, not deny: a `cd` target or `-C` folder of the command does not exist yet (`cd new && git commit`), so there is no repository to inspect. The reason names the kind (`cd target` or `-C folder`), never the path. After a `git init` earlier in the same command it is a refusal instead. An existing folder that is not a repository is still blocked (a refusal) |
 | `private-terms-missing` | not a deny: logged as `info` once per guard home when `private-terms.txt` does not exist, and the private-term check is skipped |
@@ -31,6 +32,14 @@ The same as the rule `lane` of `surface-guard`, for a session whose work reaches
 - The transcript (`transcript_path`) is read whole, with the limits of `surface-guard`. A commit that cannot be judged writes one `info` line that ends in its cause: `transcript` or `time`. A call with no `transcript_path` is not judged.
 - It is `log` whatever the mode of the guard: one `would-deny` line per session, counted apart from the rule of `surface-guard` (a session recorded there gets its own line here), and nothing toward the session deny ceiling. To block, add `"lane": "enforce"` to the `rules` of the `commit-guard` entry.
 - Not judged: what this guard does not read as a `git commit` (an alias, a script, `merge`, `revert`), files changed through the shell with no commit, and a commit in a folder that does not exist yet (`missing-folder` speaks there). The accepted limits of the transcript reader are those of `surface-guard`.
+
+## The title rule
+An item is approved with its plan file, which `tools/approve-work` checks; a title is asked none of those checks.
+- A plan file is told by the text of the entry alone: an absolute path that ends in `.md`, any letter case. Anything else is a title. One live entry of the repository and branch with a plan file is enough for nothing to be said.
+- The session has named an item when the state file of `item-context` holds an id (`hooks/lib/session-items.mjs`). A file that is missing, is no regular file, is over 64 KB or holds no JSON object is no item.
+- It is `log` whatever the mode of the guard: one `would-deny` line for each such commit, nothing toward the limit of refusals or the session ceiling. To block, add `"title-approval": "enforce"` to the `rules` of the `commit-guard` entry.
+- Not judged: a subagent, a commit with no live approval (`unapproved-work` speaks there) and the local merge of `publish-guard`.
+- It does not look for the plan or open any path, so any absolute `.md` path passes. A session that only read about an item, or named its number in passing, counts as working on it; one whose state file was cleaned (7 days, or the temp folder) counts as naming none.
 
 ## Where the text comes from
 - The message is every `-m` / `--message` (joined as paragraphs), `-F <file>` (relative to the command's folder) or `-F -` with a heredoc, `$(cat <<'EOF' ... EOF)` inside `-m`, `--trailer` lines, and the reused message of `-C`, `-c`, `--reuse-message`, `--reedit-message` and `--amend --no-edit` (read with `git log -1`). A commit with no message source (an editor) has nothing to check. `--fixup` and `--squash` skip the header check.

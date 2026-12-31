@@ -113,14 +113,16 @@ export function branchOf(run, abbrev) {
   return head.status === 0 ? head.stdout.trim() : null;
 }
 
-// Approved work: [{ repo, branch, plan, until }]. Returns '' when the repo and branch are listed and not expired, else why not.
+// Approved work: [{ repo, branch, plan, until }]. `entries` are the live ones of the repo and branch, and `why` is '' when there is
+// one, else why there is none.
 // A repository inside WSL (`wsl` = { distro }) has no Windows path: only an entry that names it as //wsl.localhost/<distro>/<Linux path>
 // matches, compared as written (backslashes read as slashes, no trailing slash), case-sensitive, with no parent-folder match. The
 // default distro (null) has no name to put in the entry, so nothing matches it.
-export function approval(top, branch, wsl = null) {
+export function liveApproval(top, branch, wsl = null) {
+  const none = (why) => ({ why, entries: [] });
   let raw;
   try { raw = fs.readFileSync(path.join(guardHome(), 'state', 'approved-work.json'), 'utf8'); } catch (e) {
-    if (e.code === 'ENOENT') return 'the approved-work list does not exist';
+    if (e.code === 'ENOENT') return none('the approved-work list does not exist');
     throw e;
   }
   const list = JSON.parse(raw);
@@ -128,9 +130,13 @@ export function approval(top, branch, wsl = null) {
   const slashed = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
   const unc = wsl?.distro ? `//wsl.localhost/${wsl.distro}/${slashed(top).replace(/^\/+/, '')}` : null;
   const here = list.filter((e) => e && typeof e.repo === 'string' && (wsl ? unc !== null && slashed(e.repo) === unc : isInside(top, e.repo) && isInside(e.repo, top)));
-  if (!here.length) return 'the repository is not in the approved-work list';
+  if (!here.length) return none('the repository is not in the approved-work list');
   const onBranch = here.filter((e) => e.branch === branch);
-  if (!onBranch.length) return 'the branch is not in the approved-work list';
+  if (!onBranch.length) return none('the branch is not in the approved-work list');
   const live = (u) => Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(u) ? `${u}T23:59:59.999` : u) > Date.now(); // a bare date lasts through that day
-  return onBranch.some((e) => live(String(e.until))) ? '' : 'the approval for this branch has expired';
+  const entries = onBranch.filter((e) => live(String(e.until)));
+  return entries.length ? { why: '', entries } : none('the approval for this branch has expired');
 }
+
+// Returns '' when the repo and branch are listed and not expired, else why not.
+export const approval = (top, branch, wsl = null) => liveApproval(top, branch, wsl).why;

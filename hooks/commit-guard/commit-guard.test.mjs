@@ -1854,6 +1854,7 @@ test('owner words: every other rule answers an allow line with no quotes as it d
     'staged-sensitive': ['allow', run(commit, { cwd: mkRepo({ staged: { '.env': 'A=1\n' } }) })],
     'protected-branch': ['allow', run(commit, { cwd: mkRepo({ branch: 'main' }) })],
     'unapproved-work': ['deny', run(commit, { approved: null })],
+    'title-approval': ['allow', (rule) => titleSend({ command: allowLine(rule, 'the owner said so', commit) })],
     'unreadable-message': ['allow', run('git commit -F -')],
     'private-terms-missing': ['info', run(commit)],
     'missing-folder': ['allow', run('cd <R>/new-dir && git commit -m "feat: x"')],
@@ -1868,4 +1869,99 @@ test('owner words: every other rule answers an allow line with no quotes as it d
     if (answer === 'deny') assert.equal(problem(results[i], 'deny', rule), '', rule);
     else assert.deepEqual([results[i].status, results[i].stdout, rowsOf(results[i], rule)], [0, '', [answer]], rule);
   });
+});
+
+// ---- an approval that is only a title, in a session that named an item ----
+const DANGER = fileURLToPath(new URL('../danger-guard/danger-guard.mjs', import.meta.url));
+const TEMPS = fwd(path.join(root, 'temps')); // the temp folder as the guard sees it: the item hook keeps the state of a session there
+const stateFile = (session) => path.join(TEMPS, 'claude-item-context', `${session}.json`);
+const nameItem = (session, text) => { fs.mkdirSync(path.dirname(stateFile(session)), { recursive: true }); fs.writeFileSync(stateFile(session), text); };
+const TITLE = 'Rework the export figures';
+const PLAN = `${fwd(root)}/items/Export-PLAN.md`;
+const ITEM = '{"042":"hash"}';
+let titled = 0;
+// A commit on an approved branch, in a session whose state file holds `state` (null: no file).
+const titleSend = ({ session = `title${++titled}`, state = ITEM, plans = [TITLE], command = 'git commit -m "feat: x"', tool = 'Bash', extra, ...opts } = {}) => {
+  if (state !== null) nameItem(session, state);
+  return send('', {
+    approved: plans.map((plan) => ({ repo: REPO, branch: 'feat/x', plan, until: '2999-12-31' })),
+    env: { TEMP: TEMPS, TMP: TEMPS, TMPDIR: TEMPS },
+    ...opts,
+    raw: { hook_event_name: 'PreToolUse', session_id: session, cwd: REPO, tool_name: tool, tool_input: { command }, ...extra },
+  });
+};
+const titleRows = (r) => r.log.filter((l) => l.rule === 'title-approval').map((l) => l.verdict);
+const answered = (r) => [r.status, r.stdout, titleRows(r)];
+const RECORDED = [0, '', ['would-deny']];
+const NOTHING = [0, '', []];
+const homeWith = (guards) => {
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  fs.writeFileSync(path.join(home, 'guards.json'), JSON.stringify({ guards }));
+  return home;
+};
+
+test('title of an item: a commit approved with a title only is recorded as would-deny and passes, in both shells', async () => {
+  for (const tool of ['Bash', 'PowerShell']) {
+    // neither a relative .md nor an absolute path of another kind is a plan file
+    for (const plan of [TITLE, 'docs/Export-PLAN.md', `${fwd(root)}/items/Export-PLAN.txt`]) {
+      assert.deepEqual(answered(await titleSend({ tool, plans: [plan] })), RECORDED, `${tool}: ${plan}`);
+    }
+  }
+  // the text is fixed words, shown here by setting the rule to enforce: no title, no path, no item id
+  const r = await titleSend({ plans: ['docs/Export-PLAN.md'], mode: 'keep', home: homeWith({ 'commit-guard': { mode: 'log', rules: { 'title-approval': 'enforce' } } }) });
+  assert.equal(problem(r, 'deny', 'title-approval'), '');
+  const text = r.decision.permissionDecisionReason;
+  for (const part of ['is only a title', 'an item approves its plan file', 'tools/approve-work/approve-work.mjs', '--plan <plan file>', '--quote "<owner words>"']) assert.ok(text.includes(part), `${part}: ${text}`);
+  const row = r.log.find((l) => l.rule === 'title-approval');
+  for (const hidden of ['Export', '042']) assert.ok(!text.includes(hidden) && !row.reason.includes(hidden), `${hidden}: ${text}`);
+});
+
+test('title of an item: a plan file is not recorded, nor a title beside a plan file', async () => {
+  assert.deepEqual(answered(await titleSend()), RECORDED, 'control');
+  const files = [PLAN, '//wsl.localhost/Ubuntu/home/me/items/Export-PLAN.md', `${fwd(root)}/items/EXPORT-PLAN.MD`,
+    ...(process.platform === 'win32' ? [PLAN.replace(/\//g, '\\')] : [])];
+  for (const file of files) assert.deepEqual(answered(await titleSend({ plans: [file] })), NOTHING, file);
+  for (const plans of [[TITLE, PLAN], [PLAN, TITLE]]) assert.deepEqual(answered(await titleSend({ plans })), NOTHING, String(plans));
+});
+
+test('title of an item: a session with no item is not recorded, nor a subagent', async () => {
+  assert.deepEqual(answered(await titleSend()), RECORDED, 'control');
+  for (const state of [null, '{}']) assert.deepEqual(answered(await titleSend({ state })), NOTHING, String(state));
+  assert.deepEqual(answered(await titleSend({ extra: { agent_id: 'a1', agent_type: 'worker' } })), NOTHING, 'subagent');
+});
+
+test('title of an item: a bad state file is no item, and the commit is answered as today', async () => {
+  assert.deepEqual(answered(await titleSend()), RECORDED, 'control');
+  fs.mkdirSync(stateFile('title-folder'), { recursive: true });
+  for (const [label, opts] of [
+    ['a folder', { session: 'title-folder', state: null }],
+    ['empty', { state: '' }],
+    ['broken JSON', { state: '{"042":' }],
+    ['a list', { state: '["042"]' }],
+    ['over 64 KB', { state: JSON.stringify({ '042': 'x'.repeat(64 * 1024) }) }],
+    ['missing', { state: null }],
+  ]) {
+    const r = await titleSend(opts);
+    // the two rows are those of any commit in a new guard home, with no list of private terms and no account map
+    assert.deepEqual([r.status, r.stderr, r.stdout, r.log.map((l) => `${l.rule} ${l.verdict}`)], [0, '', '', ['private-terms-missing info', 'account info']], label);
+  }
+});
+
+test('title of an item: 21 such commits leave an enforced refusal a refusal, and its allow line with quoted words is taken', async () => {
+  // commit-guard in log mode, as installed: a rule that did not record first would count toward the ceiling of the session
+  const home = homeWith({ 'commit-guard': { mode: 'log' }, 'danger-guard': { mode: 'enforce' } });
+  const session = 'title-many';
+  let last;
+  for (let i = 0; i < 21; i++) last = await titleSend({ session, home, mode: 'keep' });
+  assert.deepEqual([last.status, last.stdout, titleRows(last)], [0, '', Array(21).fill('would-deny')]);
+  const danger = (command) => spawnSync(process.execPath, [DANGER], {
+    input: JSON.stringify({ hook_event_name: 'PreToolUse', session_id: session, cwd: REPO, tool_name: 'Bash', tool_input: { command } }),
+    env: { ...process.env, KAIZEN_GUARD_HOME: home, KAIZEN_GUARD_TEST: '1', KAIZEN_GUARD_TEMP_ROOT: SYS },
+    encoding: 'utf8',
+  });
+  const refused = danger('git reset --hard');
+  assert.equal(refused.status, 0, refused.stderr);
+  assert.equal(JSON.parse(refused.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  const taken = danger(allowLine('reset-hard', 'the owner said "throwaway work"', 'git reset --hard'));
+  assert.deepEqual([taken.status, taken.stdout], [0, ''], taken.stderr);
 });
