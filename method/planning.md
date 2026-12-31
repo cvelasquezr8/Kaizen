@@ -38,7 +38,7 @@ Workers read down to `## Log` and report which S# they covered. Auditors read th
 Created with every new task table, in the same change (`templates/audit.md`). Rows are the last checks before delivery, each with a runnable validator and `Expected:`, per the header's delivery strategy (order, default rows, pointer row: the template). Publish only on the owner's order; with chained PRs one row per slice replaces the squash row.
 
 ## Before approval
-Before the plan judge, with `KAIZEN_BRAIN` set and `impact.json` in the item folder, run `node tools/brain-impact/brain-impact.mjs check <plan> --impact <file> --repo [<project>=]<folder>` once, show its `brain:` line with the task table, and take each hint or say why not (a taken hint changes its digest). It never blocks.
+Before the plan judge, with `KAIZEN_BRAIN` set and `impact.json` in the item folder, run `brain-impact.mjs check` with `--repo` (`tools/brain-impact/README.md`), show its `brain:` line and take each hint or say why not. It never blocks.
 
 `approve-work add` (`metrics estimate --record ... --quote` runs it) looks for these, and today only records what is missing (`tools/approve-work/README.md`):
 - Every plan: it passes `plan-lint --gate`; `--mode` says how tasks that can run together are split.
