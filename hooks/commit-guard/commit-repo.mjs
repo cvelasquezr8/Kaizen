@@ -134,7 +134,8 @@ export function liveApproval(top, branch, wsl = null) {
   const onBranch = here.filter((e) => e.branch === branch);
   if (!onBranch.length) return none('the branch is not in the approved-work list');
   const live = (u) => Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(u) ? `${u}T23:59:59.999` : u) > Date.now(); // a bare date lasts through that day
-  const entries = onBranch.filter((e) => live(String(e.until)));
+  // An `until` that is no text (a list broken by hand) makes its entry not live; it must not stop the reading of the others.
+  const entries = onBranch.filter((e) => typeof e.until === 'string' && live(e.until));
   return entries.length ? { why: '', entries } : none('the approval for this branch has expired');
 }
 

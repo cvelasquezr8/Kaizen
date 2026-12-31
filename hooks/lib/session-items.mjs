@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const MAX_BYTES = 64 * 1024; // a few ids and hashes: anything larger is not this file
+const ITEM_ID = /^\d{3}$/; // the form of the ids the item hook writes
 
 export const sessionStateFile = (sid) => path.join(os.tmpdir(), 'claude-item-context', `${String(sid).replace(/[^\w-]/g, '_')}.json`);
 
@@ -13,10 +14,11 @@ export function sessionItems(sid) {
   if (!sid) return [];
   try {
     const file = sessionStateFile(sid);
-    const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > MAX_BYTES) return []; // only a regular file is opened: reading a pipe would never end
+    const stat = fs.lstatSync(file);
+    // Only a regular file is opened: reading a pipe would never end, and a link may lead to a share that does not answer.
+    if (!stat.isFile() || stat.size > MAX_BYTES) return [];
     const state = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return state && typeof state === 'object' && !Array.isArray(state) ? Object.keys(state) : [];
+    return state && typeof state === 'object' && !Array.isArray(state) ? Object.keys(state).filter((key) => ITEM_ID.test(key)) : [];
   } catch {
     return [];
   }

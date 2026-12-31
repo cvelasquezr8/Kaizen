@@ -52,7 +52,7 @@ const generatedByAi = (text) => text.split(/\r?\n/).some((line) => [...line.matc
 const SUBJECT_RULES = new Set(['protected-branch', 'unapproved-work', 'internal-id', 'diff-internal-id']);
 // Their hatch reason must quote the owner. Those words are a decision, so the retry cap and the session ceiling do not stop them.
 const OWNER_CAP_RULES = new Set(['ai-attribution', 'workflow-phrase', 'secret-token', 'diff-secret-token']);
-const OWNER_RULES = new Set(['unapproved-work', ...OWNER_CAP_RULES]);
+const OWNER_RULES = new Set(['unapproved-work', 'title-approval', ...OWNER_CAP_RULES]);
 
 const NAMES = [
   'commit-format', 'ai-attribution', 'internal-id', 'workflow-phrase', 'private-term', 'secret-token', 'diff-internal-id', 'diff-secret-token',
@@ -436,7 +436,7 @@ function analyze(ctx) {
       const { why, entries } = liveApproval(top, branch, wsl);
       if (why) add('unapproved-work', 'deny', `The main thread may not commit here: ${why}.`, 'ask the owner to approve the plan for this repository and branch, or quote the owner in the hatch reason.');
       else if (!entries.some((e) => isPlanFile(e.plan)) && namedAnItem()) {
-        add('title-approval', 'deny', 'The approval of this repository and branch is only a title, and this session works on an item: an item approves its plan file.',
+        add('title-approval', 'deny', 'The approval of this repository and branch is only a title, and this session works on an item: an item approves its plan file. Approve it with tools/approve-work: add --plan <plan file>, with the words of the owner in --quote.',
           'approve the plan file with the words of the owner: node "$HOME/.claude/kaizen/tools/approve-work/approve-work.mjs" add --repo <dir> [--wsl <distro>] --plan <plan file> --quote "<owner words>".');
       }
     }

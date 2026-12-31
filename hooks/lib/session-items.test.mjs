@@ -56,3 +56,19 @@ test('no session id gives an empty list, whatever file the folder holds', () => 
   for (const name of ['', 'undefined', 'null']) put(name, '{"001":"h"}');
   for (const session of ['', undefined, null]) assert.deepEqual(sessionItems(session), [], String(session));
 });
+
+test('title of an item: only keys of three digits are items, as the item hook writes them', () => {
+  put('keys', '{"001":"h","12":"h","1234":"h","abc":"h","01a":"h","042":"h"}');
+  assert.deepEqual(sessionItems('keys'), ['001', '042']);
+  put('no-ids', '{"abc":"h","7":"h"}');
+  assert.deepEqual(sessionItems('no-ids'), []);
+});
+
+test('title of an item: a state file that is a link is no item', (t) => {
+  put('target', '{"001":"h"}');
+  try { fs.symlinkSync(sessionStateFile('target'), sessionStateFile('linked'), 'file'); } catch (e) {
+    if (e.code === 'EPERM') return t.skip('links need a privilege here');
+    throw e;
+  }
+  assert.deepEqual(sessionItems('linked'), []);
+});
