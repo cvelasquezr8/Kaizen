@@ -337,7 +337,7 @@ function gitOptions(until) {
 }
 
 function gitIn(dir, args, until, extra) {
-  const r = git(dir, ['-c', 'core.hooksPath=/dev/null', '-c', 'core.quotePath=false', '--no-pager', ...args], { ...gitOptions(until), ...extra });
+  const r = git(dir, ['-c', 'core.quotePath=false', '--no-pager', ...args], { ...gitOptions(until), ...extra });
   if (r.error || r.status !== 0) throw new Error(`git ${args[0]} failed in ${shellWord(dir)} (${r.error?.code ?? `exit ${r.status}`})`);
   return r.stdout;
 }

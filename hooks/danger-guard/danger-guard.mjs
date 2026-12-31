@@ -192,10 +192,16 @@ const NAMES = [
   'git-clean', 'protected-branch-delete', 'process-kill', 'subagent-process-kill', 'sql-no-where', 'no-verify', 'git-add-sensitive', 'sed-inplace-crlf', 'stdin-wait',
 ];
 
+const filters = new Map(); // a folder -> what git answered about its filters
 // git in the command's cwd. An answer ("not a repository", "outside the repository") is not an error; anything else is.
 function gitOut(cwd, args) {
   const start = (words) => spawnSync('git', [...SAFE, ...words], { cwd, encoding: 'utf8', timeout: 2000, env: { ...process.env, ...SAFE_ENV, GIT_OPTIONAL_LOCKS: '0' } });
-  const { failed, args: safe } = safeArgs(args, start);
+  // One command may name many files of one folder: its filters are asked once.
+  const ask = (words) => {
+    if (!filters.has(cwd)) filters.set(cwd, start(words));
+    return filters.get(cwd);
+  };
+  const { failed, args: safe } = safeArgs(args, ask);
   const r = failed ?? start(safe);
   if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);
   if (r.status === 0) return r.stdout;

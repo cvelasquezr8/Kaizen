@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { guardHome, BudgetExceeded, GuardRefusal } from '../lib/guard-core.mjs';
 import { normalizePath, isInside } from '../lib/path-policy.mjs';
-import { SAFE, SAFE_ENV, safeArgs, wslEnv } from '../lib/safe-git.mjs';
+import { SAFE, SAFE_ENV, SAFE_LINUX, safeArgs, wslEnv } from '../lib/safe-git.mjs';
 
 export const PROTECTED_BRANCHES = new Set(['main', 'master', 'developer', 'develop']);
 export const CHDIR = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl', 'push-location']);
@@ -18,6 +18,8 @@ export const CHDIR = new Set(['cd', 'chdir', 'pushd', 'set-location', 'sl', 'pus
 // A repository the guard cannot inspect: a deny the agent can act on, not a failed hook. `reason` is what gets
 // logged (fixed text); `message` may quote git and is only shown.
 export const refusal = (reason, message, findings) => new GuardRefusal(reason, message, 'fix what the reason names and run the commit again, or ask the orchestrator.', findings);
+// The way out when the text of the work tree is not what the commit would hold.
+export const STAGE_FIRST = 'A filter of this repository is off here: when it changes what is committed, stage the files with git add and commit with no -a and no path';
 const maxBuffer = () => (process.env.KAIZEN_GUARD_TEST === '1' && Number(process.env.KAIZEN_GUARD_MAX_BUFFER)) || 1 << 26;
 
 // `argv` run inside WSL: `wsl [-d <distro>] --exec <argv>`, with no Linux shell between. Windows git must never touch a Linux path,
@@ -37,18 +39,24 @@ export function inWsl(distro, argv, deadline = Infinity, cwd = undefined) {
 // With `apart` = { program } the process starts in the temp folder, so nothing in a repository or project folder can be found in
 // its place: a native git is then `program`, an absolute file, run with `-C dir`.
 export function git(dir, env, args, okStatus = [0], wsl = null, deadline = Infinity, apart = null) {
-  const { failed, args: safe } = safeArgs(args, (ask) => start(dir, env, ask, wsl, deadline, apart));
+  const { failed, off, args: safe } = safeArgs(args, (ask) => start(dir, env, ask, wsl, deadline, apart));
   const r = failed ?? start(dir, env, safe, wsl, deadline, apart);
   if (r.error?.code === 'ETIMEDOUT') throw new BudgetExceeded(`git ${args[0]} timed out`); // killed by its own timeout, maybe before the deadline: an overrun
   // git did start: what it has to say does not fit, so the call cannot be inspected, and a smaller one can.
-  if (r.error?.code === 'ENOBUFS') throw refusal('the diff is too large to be read', 'the diff is too large to be read: split the commit into smaller ones; one file that is too large alone is committed by the owner.');
+  if (r.error?.code === 'ENOBUFS') {
+    const asked = failed ? 'config' : args[0];
+    const what = asked === 'diff' ? 'the diff' : `the answer of git ${asked}`;
+    const wayOut = asked === 'diff' ? `: split the commit into smaller ones; one file that is too large alone is committed by the owner.${off ? ` ${STAGE_FIRST}.` : ''}` : '';
+    throw Object.assign(refusal(`${what} is too large to be read`, `${what} is too large to be read${wayOut}`), { why: 'too-large' });
+  }
+  if (failed?.why) throw refusal('a filter of the repository cannot be turned off, so the commit cannot be inspected', `git ${args[0]} failed: ${r.stderr}`);
   if (r.error || r.status === null) throw new Error(`git ${args[0]} could not run: ${r.error?.message ?? 'timed out'}`);
   if (!okStatus.includes(r.status)) throw refusal('git answered with an error, so the commit cannot be inspected', `git ${args[0]} failed: ${r.stderr.replace(/\0/g, '').trim().slice(0, 200)}`); // wsl's own messages come out as UTF-16
-  return r;
+  return off ? Object.assign(r, { off }) : r;
 }
 function start(dir, env, args, wsl, deadline, apart) {
   // The guard only reads: fsmonitor would start a daemon in every repo it inspects and change the git process count.
-  return wsl ? inWsl(wsl.distro, ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', '-C', dir, ...SAFE, ...args], deadline, apart ? os.tmpdir() : undefined)
+  return wsl ? inWsl(wsl.distro, ['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', '-C', dir, ...SAFE_LINUX, ...args], deadline, apart ? os.tmpdir() : undefined)
     : spawnSync(apart ? apart.program : 'git', ['-c', 'core.fsmonitor=false', '-c', 'core.quotepath=off', ...(apart ? ['-C', dir] : []), ...SAFE, ...args], {
       cwd: apart ? os.tmpdir() : dir, encoding: 'utf8', timeout: Math.max(1, Math.min(2500, deadline - Date.now())), maxBuffer: maxBuffer(), env: { ...process.env, ...env, ...SAFE_ENV, GIT_OPTIONAL_LOCKS: '0' },
     });

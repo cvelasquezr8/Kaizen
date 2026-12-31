@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { git as guardGit } from '../commit-guard/commit-repo.mjs';
 import { git as writtenGit, repoOf } from './written-repos.mjs';
-import { attributes, control, edit, makeRepo, nestedBare, setup } from '../worker-report/fixtures/planted.mjs';
+import { LFS_MISSING, attributes, control, edit, lfsRepo, makeRepo, nestedBare, setup } from '../worker-report/fixtures/planted.mjs';
 
 const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kaizen-safe-git-')));
 after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
@@ -252,6 +252,38 @@ test('a submodule that asks for its own diff gets no second git in it', () => {
   assert.ok(repo.ran(), 'the control: git alone runs it');
 });
 
+// Git LFS starts the programs that `lfs.extension.*` of a repository names, through the filter that the user defines.
+test('not run by the hooks: the program of an extension of Git LFS, which the filter of the user starts', { skip: LFS_MISSING }, (t) => {
+  const repo = lfsRepo(fs.mkdtempSync(path.join(root, 'ext-')));
+  Object.assign(process.env, repo.env);
+  t.after(() => delete process.env.GIT_CONFIG_GLOBAL);
+  const mark = `${repo.dir}.ran`;
+  script(`${repo.dir}/.git/ext.sh`, `echo ran >> '${mark}'; cat`);
+  for (const [key, value] of [['clean', `sh ${repo.dir}/.git/ext.sh %f`], ['smudge', 'cat'], ['priority', '0']]) repo.git('config', `lfs.extension.x.${key}`, value);
+  hooksWorkIn(repo.dir);
+  assert.ok(!fs.existsSync(mark), 'the repository ran its own command');
+  fs.writeFileSync(`${repo.dir}/x.bin`, 'six\n');
+  plain(repo.dir, 'status', '--porcelain')();
+  assert.ok(fs.existsSync(mark), 'the control: git alone runs it');
+});
+
+test('Git LFS set inside the repository with the words of the user stays; with other words it is emptied', { skip: LFS_MISSING }, (t) => {
+  const repo = lfsRepo(fs.mkdtempSync(path.join(root, 'local-')));
+  Object.assign(process.env, repo.env);
+  t.after(() => delete process.env.GIT_CONFIG_GLOBAL);
+  fs.writeFileSync(`${repo.dir}/x.bin`, 'one\n'); // as committed: only the filter can tell
+  let read = 0;
+  const status = () => {
+    fs.utimesSync(`${repo.dir}/x.bin`, new Date(0), new Date(1e12 + 1000 * ++read)); // another time each call: git reads it again
+    return [writtenGit(repo.dir, ['status', '--porcelain'], { timeout: TIMEOUT }).stdout, guardGit(repo.dir, {}, ['status', '--porcelain']).stdout];
+  };
+  repo.git('lfs', 'install', '--local');
+  assert.deepEqual(status(), ['', '']);
+  repo.git('lfs', 'install', '--local', '--force', '--skip-smudge');
+  repo.git('config', 'filter.lfs.clean', 'git-lfs clean --  %f'); // one word of the repository that the user does not have
+  assert.deepEqual(status(), [' M x.bin\n', ' M x.bin\n']);
+});
+
 const listed = (...names) => () => ({ status: 0, stdout: names.map(([scope, name]) => `${scope}\0${name}\0`).join('') });
 const none = () => assert.fail('git was asked');
 
@@ -293,6 +325,68 @@ test('safeArgs: a name with "=", a byte that is not UTF-8, or more names than a 
   }
   // a name of the system or the user is not emptied, so it may hold anything
   assert.ok(safeArgs(['status'], listed(['global', 'filter.a=b.clean'])).args);
+});
+
+// The answer of git with the value of each key, as the question asks for it.
+const holding = (...entries) => () => ({ status: 0, stdout: entries.map(([scope, key, value]) => `${scope}\0${key}\n${value}\0`).join('') });
+const emptied = (name) => ['-c', `${name}.clean=`, '-c', `${name}.process=`, '-c', `${name}.required=false`];
+
+test('safeArgs: a filter the repository repeats word for word stays, and one word of its own empties it', async () => {
+  const { safeArgs } = await safeGit();
+  const outer = [['system', 'filter.lfs.clean', 'lfs clean'], ['global', 'filter.lfs.process', 'lfs process\nsecond line']];
+  const same = safeArgs(['status'], holding(...outer, ['local', 'filter.lfs.clean', 'lfs clean'], ['worktree', 'filter.lfs.process', 'lfs process\nsecond line']));
+  assert.deepEqual([same.args, same.off], [['status', '--ignore-submodules=dirty'], false]);
+  for (const mine of [['local', 'filter.lfs.clean', 'other'], ['local', 'filter.lfs.process', 'lfs clean'], ['local', 'filter.LFS.clean', 'lfs clean']]) {
+    const name = mine[1].slice(0, mine[1].lastIndexOf('.'));
+    const { args, off } = safeArgs(['status'], holding(...outer, ['local', 'filter.lfs.clean', 'lfs clean'], mine));
+    assert.deepEqual([args, off], [[...emptied(name), 'status', '--ignore-submodules=dirty'], true], mine.join(' '));
+  }
+});
+
+test('safeArgs: an extension of Git LFS of the repository empties every filter, one of the user none', async () => {
+  const { safeArgs } = await safeGit();
+  const filters = [['system', 'filter.lfs.clean', 'lfs clean'], ['global', 'filter.wrap.process', 'sh wrap'], ['local', 'filter.lfs.clean', 'lfs clean']];
+  const status = ['status', '--ignore-submodules=dirty'];
+  for (const key of ['lfs.extension.x.clean', 'lfs.Extension.x.smudge']) {
+    assert.deepEqual(safeArgs(['status'], holding(...filters, ['local', key, 'x'])).args, [...emptied('filter.lfs'), ...emptied('filter.wrap'), ...status], key);
+  }
+  assert.deepEqual(safeArgs(['status'], holding(...filters, ['global', 'lfs.extension.x.clean', 'x'], ['local', 'lfs.url', 'x'])).args, status);
+});
+
+test('safeArgs: a filter name with a quote or a backslash is a refusal', async () => {
+  const { safeArgs } = await safeGit();
+  for (const name of ['q"q', 'b\\b']) {
+    const { failed, args } = safeArgs(['status'], listed(['local', `filter.${name}.clean`]));
+    assert.equal(args, undefined, name);
+    assert.ok(failed.stderr.startsWith(`fatal: the filter "${name}" of this repository cannot be turned off`), failed.stderr);
+    assert.ok(failed.stderr.length < 200, 'the message is cut at 200 characters by its readers');
+  }
+});
+
+test('safeArgs: after `--` a word is a path, so a diff of the file "--cached" empties the filters of the repository', async () => {
+  const { safeArgs } = await safeGit();
+  const { args } = safeArgs(['diff', '--', '--cached'], listed(['local', 'filter.x.clean']));
+  assert.deepEqual(args.slice(0, 2), ['-c', 'filter.x.clean=']);
+  assert.deepEqual(args.slice(-2), ['--', '--cached']);
+});
+
+test('a search in a sparse partial clone that lacks its .gitignore fetches nothing', () => {
+  const up = fresh();
+  fs.writeFileSync(`${up.dir}/.gitignore`, 'x.pem\n');
+  setup(up.dir, 'add', '-A');
+  setup(up.dir, 'commit', '-qm', 'ignore');
+  setup(up.dir, 'config', 'uploadpack.allowFilter', 'true');
+  const dir = `${up.dir}-sparse`;
+  setup(root, 'clone', '-q', '--no-checkout', '--filter=blob:none', `file://${up.dir}`, dir);
+  setup(dir, 'read-tree', 'HEAD');
+  setup(dir, 'update-index', '--skip-worktree', '.gitignore');
+  setup(dir, 'config', 'remote.origin.uploadpack', `${up.run}; false`);
+  fs.writeFileSync(`${dir}/x.pem`, 'fake\n');
+  up.ran();
+  assert.equal(hook('sensitive-path-guard', dir), 0);
+  assert.ok(!up.ran(), 'the repository ran its own command');
+  plain(dir, 'check-ignore', 'x.pem')();
+  assert.ok(up.ran(), 'the control: git alone runs it');
 });
 
 test('wslEnv: the variables of a safe start are named once and with no flag, and what WSLENV held stays', async () => {

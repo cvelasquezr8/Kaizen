@@ -46,9 +46,10 @@ const deadline = Math.floor(Date.now() - performance.now()) + (Number(process.en
 let input;
 let verdict = 'error';
 let attest = 'not-run';
+let why; // the fixed text of a check that was not made
 let errorCount = 0;
 let lacks = [];
-process.on('exit', () => logRun('worker-report', { session: input?.session_id, toolUseId: null, ms: Math.round(performance.now()), verdict, attest, errors: errorCount, ...(lacks.length ? { lacks } : {}) }));
+process.on('exit', () => logRun('worker-report', { session: input?.session_id, toolUseId: null, ms: Math.round(performance.now()), verdict, attest, errors: errorCount, ...(why ? { why } : {}), ...(lacks.length ? { lacks } : {}) }));
 
 class CouldNotCheck extends Error {}
 const slash = (p) => p.replaceAll('\\', '/');
@@ -104,7 +105,7 @@ function knownFailures(text) {
 // Paths `git status` shows changed in a repo, as { absolute path (its pathKey) -> path relative to the repo top }.
 function changedIn(top, bin) {
   const r = git(top, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], gitOptions(bin));
-  if (r.error || r.status !== 0) throw new CouldNotCheck('git status failed');
+  if (r.error || r.status !== 0) throw new CouldNotCheck(r.why ?? 'git status failed');
   const changed = new Map();
   const entries = r.stdout.split('\0');
   for (let i = 0; i < entries.length; i++) {
@@ -136,16 +137,16 @@ function attestFiles(report, cwd, transcript) {
     let wrote;
     try { wrote = writtenFiles(transcript, cwd); } catch { throw new CouldNotCheck('the transcript cannot be read'); }
     const tops = new Map();
-    for (const dir of new Map([cwd, ...wrote.dirs].map((d) => [pathKey(d), d])).values()) {
-      const repo = repoOf(dir, gitOptions(bin));
-      if (repo.failed) throw new CouldNotCheck('git repo discovery failed');
-      if (repo.top) tops.set(pathKey(repo.top), repo.top);
-    }
     const changed = new Map();
     const topOf = new Map();
-    for (const top of tops.values()) {
+    const look = (dir) => {
+      const { failed, top } = repoOf(dir, gitOptions(bin));
+      if (failed) throw new CouldNotCheck('git repo discovery failed');
+      if (!top || tops.has(pathKey(top))) return;
+      tops.set(pathKey(top), top);
       for (const [file, rel] of changedIn(top, bin)) { changed.set(file, rel); topOf.set(file, top); }
-    }
+    };
+    for (const dir of new Map([cwd, ...wrote.dirs].map((d) => [pathKey(d), d])).values()) look(dir);
 
     const errors = [];
     const listed = report.fields.files_changed.includes('none') ? [] : report.fields.files_changed;
@@ -172,7 +173,12 @@ function attestFiles(report, cwd, transcript) {
     const inRepo = (file) => [...tops.keys()].some((top) => under(file, top));
     for (const { claim, paths } of claims) {
       const inside = paths.filter(inRepo);
-      if (inside.length && !inside.some((p) => [...changed.keys()].some((c) => under(c, p)))) errors.push(`files_changed lists ${claim} but git shows no change in it`);
+      const shows = () => inside.some((p) => [...changed.keys()].some((c) => under(c, p)));
+      if (!inside.length || shows()) continue;
+      // The status of a repository does not look into its submodules: a claimed one is asked as the repository it is. Git answers
+      // no status inside a `.git` folder, so nothing is asked there.
+      for (const p of inside) if (fs.existsSync(p) && !p.split(path.sep).includes('.git')) look(fs.statSync(p).isDirectory() ? p : path.dirname(p));
+      if (!shows()) errors.push(`files_changed lists ${claim} but git shows no change in it`);
     }
     const norm = (s) => sameDir(slash(s));
     const scratch = norm(String(report.fields.scratch ?? ''));
@@ -186,7 +192,7 @@ function attestFiles(report, cwd, transcript) {
     }
     return { errors, state: errors.length ? 'failed' : 'ok', files: [...filesOf(changed, claims, listed), ...leftOut] };
   } catch (e) {
-    if (e instanceof CouldNotCheck) return { errors: [], state: 'could-not-check' };
+    if (e instanceof CouldNotCheck) return { errors: [], state: 'could-not-check', why: e.message };
     throw e;
   }
 }
@@ -316,6 +322,7 @@ try {
       if (report.ok) {
         const checked = attestFiles(report, input.cwd, input.agent_transcript_path);
         attest = checked.state;
+        why = checked.why;
         errors.push(...checked.errors);
         changed = checked.files;
       }

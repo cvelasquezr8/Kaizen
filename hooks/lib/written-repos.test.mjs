@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NO_DAEMON, git, pathKey, repoOf, sameDir, shellTargets, writtenFiles, wslPath } from './written-repos.mjs';
+import { SAFE_LINUX } from './safe-git.mjs';
 
 const TIMEOUT = 20000;
 
@@ -26,7 +27,7 @@ function makeRepo(dir, name) {
 const tool = (name, input) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name, input }] } }) + '\n';
 
 test('NO_DAEMON keeps the file-system monitor off', () => {
-  const off = ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'hook.post-index-change.enabled=false', 'log.showSignature=false', 'safe.bareRepository=explicit'];
+  const off = ['core.fsmonitor=false', `core.hooksPath=${process.platform === 'win32' ? '//./NUL' : '/dev/null'}`, 'hook.post-index-change.enabled=false', 'log.showSignature=false', 'safe.bareRepository=explicit'];
   assert.deepEqual(NO_DAEMON, off.flatMap((option) => ['-c', option]));
 });
 
@@ -40,6 +41,18 @@ test('git runs the real git in the folder, with the no-daemon options', (t) => {
   const r = git(repo, ['rev-parse', '--show-toplevel'], { timeout: TIMEOUT });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(sameDir(path.resolve(r.stdout.trim())), sameDir(repo));
+});
+
+test('the question about the filters and the command share one time limit', (t) => {
+  const repo = makeRepo(scratch(t), 'repo');
+  const slow = path.join(scratch(t), 'slow-git.mjs');
+  fs.writeFileSync(slow, `import { spawnSync } from 'node:child_process';
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+process.exit(spawnSync('git', process.argv.slice(2), { stdio: 'inherit' }).status);
+`);
+  // each of the two calls fits the limit alone
+  const r = git(repo, ['status', '--porcelain'], { timeout: 3500, bin: [process.execPath, slow] });
+  assert.equal(r.error?.code, 'ETIMEDOUT', `status ${r.status}: ${r.stderr}`);
 });
 
 test('git puts NO_DAEMON before the arguments and runs the given bin instead of git', (t) => {
@@ -204,7 +217,7 @@ test('git for a share folder runs git inside that distribution, on the Linux fol
   fakeWsl(t);
   const r = git(`//wsl.localhost/${DISTRO}/home/Me`, ['ls-files', '-z'], { timeout: TIMEOUT });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(JSON.parse(r.stdout), ['-d', DISTRO, '--exec', 'git', '-C', '/home/Me', ...NO_DAEMON, 'ls-files', '-z']);
+  assert.deepEqual(JSON.parse(r.stdout), ['-d', DISTRO, '--exec', 'git', '-C', '/home/Me', ...SAFE_LINUX, 'ls-files', '-z']);
 });
 
 test('git starts nothing for a share path it cannot map, and reports wsl\'s own failure as an error', onlyWindows, (t) => {
@@ -221,7 +234,7 @@ test('git inside WSL is told to fetch nothing through WSLENV, which keeps what t
   const held = process.env.WSLENV;
   t.after(() => { if (held === undefined) delete process.env.WSLENV; else process.env.WSLENV = held; });
   const seen = (env) => JSON.parse(git(`//wsl.localhost/${DISTRO}/home/Me`, ['status'], { timeout: TIMEOUT, ...(env && { env }) }).stdout);
-  const words = ['-d', DISTRO, '--exec', 'git', '-C', '/home/Me', ...NO_DAEMON, 'status', '--ignore-submodules=dirty'];
+  const words = ['-d', DISTRO, '--exec', 'git', '-C', '/home/Me', ...SAFE_LINUX, 'status', '--ignore-submodules=dirty'];
   delete process.env.WSLENV;
   assert.deepEqual(seen(), ['1', 'GIT_NO_LAZY_FETCH', words]);
   process.env.WSLENV = 'KEPT/p:OTHER';

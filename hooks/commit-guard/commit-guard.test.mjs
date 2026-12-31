@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { control, edit, makeRepo, nestedBare, plant, plantNamed, setup } from '../worker-report/fixtures/planted.mjs';
+import { control, edit, makeRepo, nestedBare, plant, plantNamed, setup, LFS_MISSING, lfsRepo } from '../worker-report/fixtures/planted.mjs';
 
 // A test run inside a worker pane must not turn the worker rule on for the guards it spawns.
 for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR']) delete process.env[k];
@@ -1708,7 +1708,7 @@ test('a filter that cannot be turned off refuses a commit that reads the work tr
   edit(repo.dir);
   repo.ran();
   assert.equal(silent(await send('git commit -m "feat: x"', opts)), '');
-  for (const command of ['git commit -am "feat: x"', 'git commit a.txt -m "feat: x"']) refused(await send(command, opts), /git diff failed: fatal: the filter "a=b" of this repository cannot be turned off/, REFUSED.git, command);
+  for (const command of ['git commit -am "feat: x"', 'git commit a.txt -m "feat: x"']) refused(await send(command, opts), /git diff failed: fatal: the filter "a=b" of this repository cannot be turned off/, 'a filter of the repository cannot be turned off, so the commit cannot be inspected', command);
   assert.ok(!repo.ran(), 'the repository ran its own command');
   control(repo);
 });
@@ -1761,4 +1761,38 @@ await import(${JSON.stringify(pathToFileURL(fakeWsl).href)});
     assert.equal(wslCalls().filter((c) => c.argv[0] === 'git').length, calls, command);
     for (const line of fs.readFileSync(told, 'utf8').split('\n').filter(Boolean)) assert.deepEqual(JSON.parse(line), ['1', 'KEPT/p:GIT_NO_LAZY_FETCH'], command);
   }
+});
+
+test('after a commit -am in an ordinary Git LFS repository the work tree is as it was', { skip: LFS_MISSING }, async () => {
+  const at = fs.mkdtempSync(path.join(root, 'lfs-'));
+  const repo = lfsRepo(at);
+  const before = repo.tree();
+  const approved = [{ repo: repo.dir, branch: 'feat/x', plan: 'plan.md', until: '2999-12-31' }];
+  assert.equal(silent(await send('git commit -am "feat: x"', { cwd: repo.dir, approved, env: { ...repo.env, HOME: at, USERPROFILE: at } })), '');
+  assert.deepEqual(repo.tree(), before);
+});
+
+test('a refusal over text read as it is in the work tree, a filter being off, names the way out: stage, then commit', async () => {
+  const repo = mkRepo({ modified: { 'a.txt': `${T.token}\n` }, staged: { 'c.txt': 'x\n' } });
+  const off = async (command) => (await send(command, { cwd: repo })).decision?.permissionDecisionReason ?? '';
+  const way = /A filter of this repository is off here: .*stage the files with git add and commit with no -a and no path\./;
+  assert.doesNotMatch(await off('git commit -am "feat: x"'), way);
+  git(repo, 'config', 'filter.strip.clean', 'sed s/x/y/');
+  assert.match(await off('git commit -am "feat: x"'), way);
+  assert.doesNotMatch(await off('git commit -m "feat: x"'), way);
+});
+
+test('too large: what is not a diff is named by its git command, with no advice to split the commit', async () => {
+  const repo = mkRepo({ message: `chore: init\n\n${'a long line of the message\n'.repeat(200)}`, staged: { 'c.txt': 'x\n' } });
+  const r = await send('git commit -C HEAD', { cwd: repo, env: limit(2000) });
+  refused(r, /^the answer of git log is too large to be read(?!: split)/, 'the answer of git log is too large to be read', 'log');
+});
+
+test('[wsl] every git started there gets the words of the safe start for Linux', async () => {
+  const { SAFE_LINUX } = await import('../lib/safe-git.mjs');
+  assert.ok(SAFE_LINUX.includes('core.hooksPath=/dev/null'));
+  assert.equal(silent(await wslSend(`${WSL} -C ${lx(REPO)} commit --amend --no-edit`)), '');
+  const calls = wslCalls().filter((c) => c.argv[0] === 'git');
+  assert.ok(calls.length);
+  for (const { argv } of calls) assert.deepEqual(argv.slice(8, 8 + SAFE_LINUX.length), SAFE_LINUX, argv.join(' '));
 });

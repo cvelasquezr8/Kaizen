@@ -1959,7 +1959,7 @@ syncBuiltinESMExports();`);
     assert.ok(c.args.includes('core.fsmonitor=false'), c.args.join(' '));
   }
   // rev-parse runs no hook and no pager; the two that read the history are told so.
-  for (const c of started.slice(1)) assert.ok(c.args.includes('core.hooksPath=/dev/null') && c.args.includes('--no-pager'), c.args.join(' '));
+  for (const c of started.slice(1)) assert.ok(c.args.filter((a) => a.startsWith('core.hooksPath=')).join() === `core.hooksPath=${process.platform === 'win32' ? '//./NUL' : '/dev/null'}` && c.args.includes('--no-pager'), c.args.join(' '));
   for (const flag of ['--no-ext-diff', '--no-textconv', '--no-show-signature', '--no-merges']) assert.ok(started[1].args.includes(flag), flag);
 
   // All the children of one Stop share 10 seconds: the clock of the hook is moved on by each of them.

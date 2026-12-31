@@ -75,3 +75,32 @@ export function plantNamed(repo, name = 'a=b') {
   attributes(repo.dir, `* filter=${name}`);
   return repo;
 }
+
+export const LFS_MISSING = spawnSync('git-lfs', ['version']).status !== 0 && 'git-lfs is not installed';
+
+// An ordinary repository with Git LFS, whose filter is in a user configuration of its own: x.bin is stored as a pointer and holds an
+// edit of the same size. { dir, env (the user configuration), git, tree (what git and the disk show of the work tree) }.
+export function lfsRepo(root) {
+  const config = path.join(root, 'lfs.gitconfig');
+  fs.writeFileSync(config, '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n\trequired = true\n');
+  const env = { GIT_CONFIG_GLOBAL: fwd(config) };
+  const dir = path.join(root, 'lfs');
+  fs.mkdirSync(dir);
+  // not setup(): its core.hooksPath would have Git LFS write in the work tree while the repository is built
+  const git = (...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', ...args], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+    assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout;
+  };
+  git('init', '-q', '-b', 'feat/x');
+  for (const [name, text] of [['.gitattributes', '*.bin filter=lfs -text\n'], ['a.txt', 'one\n'], ['b.txt', 'one\n'], ['x.bin', 'one\n']]) fs.writeFileSync(path.join(dir, name), text);
+  git('add', '-A');
+  git('commit', '-q', '-m', 'init');
+  assert.match(git('cat-file', '-p', 'HEAD:x.bin'), /^version https:\/\/git-lfs/);
+  fs.writeFileSync(path.join(dir, 'x.bin'), 'two\n');
+  const tree = () => ({
+    files: fs.readdirSync(dir, { recursive: true }).map(fwd).filter((file) => file !== '.git' && !file.startsWith('.git/')).sort(),
+    status: git('status', '--porcelain', '--untracked-files=all'),
+  });
+  return { dir: fwd(dir), env, git, tree };
+}

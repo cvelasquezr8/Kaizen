@@ -8,7 +8,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { SAFE, SAFE_ENV, safeArgs, wslEnv } from './safe-git.mjs';
+import { SAFE, SAFE_ENV, SAFE_LINUX, safeArgs, wslEnv } from './safe-git.mjs';
 
 const WRITERS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 
@@ -39,9 +39,10 @@ export function pathKey(p) {
 
 // The one place that decides how git is started for a folder.
 export function git(cwd, args, options = {}) {
-  // The question about the filters gives its answer here, whatever the caller does with that of its own command.
+  // The question about the filters gives its answer here, whatever the caller does with that of its own command. Both share its time.
+  const end = Date.now() + options.timeout;
   const { failed, args: safe } = safeArgs(args, (ask) => start(cwd, ask, { ...options, stdio: undefined, encoding: 'utf8' }));
-  return failed ?? start(cwd, safe, options);
+  return failed ?? start(cwd, safe, options.timeout ? { ...options, timeout: Math.max(1, end - Date.now()) } : options);
 }
 function start(cwd, args, { timeout, bin, ...extra } = {}) {
   const wsl = bin ? null : wslPath(cwd);
@@ -54,7 +55,7 @@ function start(cwd, args, { timeout, bin, ...extra } = {}) {
   if (wsl.unmapped) return { error: new Error('no Linux folder for this share path'), status: null, stdout: '', stderr: '' };
   const script = process.env.KAIZEN_GUARD_TEST === '1' ? process.env.KAIZEN_GUARD_WSL : undefined;
   options.env.WSLENV = wslEnv(env.WSLENV); // named there, and not in the words given to wsl, which stay as they are
-  const r = spawnSync(script ? process.execPath : 'wsl', [...(script ? [script] : []), '-d', wsl.distro, '--exec', 'git', '-C', wsl.dir, ...NO_DAEMON, ...args], options);
+  const r = spawnSync(script ? process.execPath : 'wsl', [...(script ? [script] : []), '-d', wsl.distro, '--exec', 'git', '-C', wsl.dir, ...SAFE_LINUX, ...args], options);
   // A Linux program exits with 0 to 255; wsl's own failure (-1, read as 4294967295) is no answer from git.
   if (!r.error && r.status > 255) r.error = new Error('wsl failed');
   return r;

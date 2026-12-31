@@ -48,6 +48,7 @@ function diffRepo(dir, diff, untracked, wrote) {
   try {
     d = git(dir, ['diff', '--text', base, '--no-ext-diff'], { stdio: ['ignore', fd, 'ignore'], timeout: budget });
   } finally { fs.closeSync(fd); }
+  if (d.why === 'filter-refused') return 'a filter of the repo cannot be turned off';
   if (d.error || d.status !== 0) return 'git diff failed';
   const others = git(dir, ['ls-files', '--others', '--exclude-standard', '-z'], { timeout: budget, maxBuffer: 64 * 1024 * 1024 });
   if (others.error || others.status !== 0) return 'git ls-files failed';

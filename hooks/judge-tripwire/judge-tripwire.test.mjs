@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeShare } from '../worker-report/fixtures/fake-share.mjs';
 import { SAFE } from '../lib/safe-git.mjs';
-import { control, edit, makeRepo as planRepo, nestedBare, plant, plantNamed } from '../worker-report/fixtures/planted.mjs';
+import { control, edit, makeRepo as planRepo, nestedBare, plant, plantNamed, LFS_MISSING, lfsRepo } from '../worker-report/fixtures/planted.mjs';
 
 const hook = fileURLToPath(new URL('./judge-tripwire.mjs', import.meta.url));
 const judgeTool = fileURLToPath(new URL('../../tools/judge/judge.mjs', import.meta.url));
@@ -819,7 +819,16 @@ test('a filter that cannot be turned off leaves the run unchecked, never clean',
   edit(repo.dir);
   repo.ran();
   assert.equal(afterEdit(s, 'f1', repo.dir, `${repo.dir}/a.txt`), 'could-not-check');
-  assert.equal(s.logLines().at(-1).reason, 'git diff failed');
+  assert.equal(s.logLines().at(-1).reason, 'a filter of the repo cannot be turned off');
   assert.ok(!repo.ran(), 'the repository ran its own command');
   control(repo);
+});
+
+test('after the check of a run in an ordinary Git LFS repository the work tree is as it was', { skip: LFS_MISSING }, (t) => {
+  const s = setup(t);
+  const repo = lfsRepo(s.dir);
+  const before = repo.tree();
+  s.run(s.input({ cwd: repo.dir, agent_id: 'lfs', agent_transcript_path: s.write('lfs.jsonl', `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: `${repo.dir}/x.bin` } }] } })}\n`) }), repo.env);
+  assert.equal(s.verdict('lfs').verdict, 'clean', JSON.stringify(s.logLines()));
+  assert.deepEqual(repo.tree(), before);
 });

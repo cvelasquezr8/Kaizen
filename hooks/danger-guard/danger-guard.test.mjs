@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from '../lib/shell-parse.mjs';
-import { control, edit, makeRepo, nestedBare, plant, plantNamed } from '../worker-report/fixtures/planted.mjs';
+import { control, edit, makeRepo, nestedBare, plant, plantNamed, LFS_MISSING, lfsRepo } from '../worker-report/fixtures/planted.mjs';
 
 const guard = fileURLToPath(new URL('./danger-guard.mjs', import.meta.url));
 const DEFAULT_CONFIG = fileURLToPath(new URL('../guards.default.json', import.meta.url)); // the config a fresh install gets
@@ -1964,4 +1964,21 @@ test('a filter that cannot be turned off never makes a delete recoverable: the g
   }
   assert.ok(!repo.ran(), 'the repository ran its own command');
   control(repo);
+});
+
+test('after a delete in an ordinary Git LFS repository the work tree is as it was', { skip: LFS_MISSING }, async () => {
+  const repo = lfsRepo(fs.mkdtempSync(path.join(root, 'lfs-')));
+  const before = repo.tree();
+  assert.equal(problem(await send('rm x.bin', { cwd: repo.dir, env: repo.env }), 'deny', 'delete-unrecoverable'), '');
+  assert.deepEqual(repo.tree(), before);
+});
+
+test('a delete of several files of one folder asks git about its filters once', async () => {
+  const { repo, env } = planted((made) => made);
+  const trace = path.join(path.dirname(repo.dir), 'trace.jsonl');
+  const r = await send('rm a.txt b.txt', { cwd: repo.dir, env: { ...env, GIT_TRACE2_EVENT: fwd(trace) } });
+  assert.deepEqual([r.status, r.stdout], [0, ''], r.stderr);
+  const started = fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.event === 'start').map((e) => e.argv);
+  assert.equal(started.filter((argv) => argv.includes('status')).length, 2, 'one status for each file');
+  assert.equal(started.filter((argv) => argv.includes('config')).length, 1);
 });
