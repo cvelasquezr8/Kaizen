@@ -114,7 +114,7 @@ function pathOf(entry, unread) {
 }
 
 // The paths of a Files cell. Reading free text is never complete, so one strict format is accepted and the rest refused.
-function filesOf(cell, refuse) {
+export function filesOf(cell, refuse) {
   const unread = (why) => refuse(`cannot read the files in "${cell}": ${why}`);
   if (TBD.test(cell)) unread('TBD names no path');
   const entries = entriesOf(cell) ?? unread('a parenthesis has no partner');
