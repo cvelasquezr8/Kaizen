@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
+import { nestedBare, plantNamed } from '../worker-report/fixtures/planted.mjs';
 
 // A test run inside a worker pane must not turn the worker rule on for the guards it spawns.
 for (const k of ['KAIZEN_ROLE', 'KAIZEN_PANE', 'CLAUDE_CONFIG_DIR']) delete process.env[k];
@@ -1855,4 +1856,38 @@ test('suite result: a rule of the guard in enforce by its own entry still leaves
     const r = pushTo(repo, command, { home: newHome({ mode: 'log', rules: { [rule]: 'enforce' } }) });
     assert.deepEqual([r.decision.permissionDecision, rowsOf(r)], ['deny', `suite:would-deny,${rule}:deny`], rule);
   }
+});
+
+test('[push-state] a folder of a clone that only looks like a bare repository is not read as one', () => {
+  const nested = nestedBare(fs.mkdtempSync(path.join(root, 'nested-')));
+  fs.appendFileSync(`${nested.lib}/config`, `[remote "origin"]\n\turl = ${KZ_URL}\n`);
+  assert.equal(stateLine(send('git push origin main:main', { mode: 'enforce', cwd: nested.lib })).state, 'not-config-origin');
+});
+
+test('suite result: a filter that cannot be turned off does not keep the files of a push from being read', () => {
+  const repo = suiteRepo();
+  plantNamed({ dir: repo.real, run: 'true' });
+  assert.deepEqual(suiteRows(pushTo(repo)), ['would-deny']);
+});
+
+test('suite result: a list of files over the limit of git says that it is too large', () => {
+  const repo = suiteRepo({ change: null });
+  for (let i = 0; i < 40; i++) fs.writeFileSync(path.join(repo.real, `module-${i}.mjs`), 'code\n');
+  repo.commit('many');
+  const r = pushTo(repo, 'git push origin main', { env: { KAIZEN_GUARD_MAX_BUFFER: '300' } });
+  assert.deepEqual(r.log.filter((l) => l.rule === 'suite').map((l) => [l.verdict, l.reason]), [['info', 'the answer of git is too large to be read, so the suite result of this push is not asked']]);
+});
+
+test('suite result: a moved submodule is code, also where .gitmodules says to ignore it', () => {
+  const repo = suiteRepo({ change: null });
+  const link = (commit, message) => {
+    gitSays(repo.real, 'update-index', '--add', '--cacheinfo', `160000,${commit},sm`);
+    gitSays(repo.real, 'commit', '-q', '--allow-empty', '-m', message);
+  };
+  fs.writeFileSync(path.join(repo.real, '.gitmodules'), '[submodule "sm"]\n\tpath = sm\n\turl = ./sm\n\tignore = all\n');
+  gitSays(repo.real, 'add', '.gitmodules');
+  link(repo.head, 'sm');
+  gitSays(repo.real, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  link(gitSays(repo.real, 'rev-parse', 'HEAD'), 'move');
+  assert.deepEqual(suiteRows(pushTo(repo)), ['would-deny']);
 });

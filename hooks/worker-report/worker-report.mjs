@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// class: advisory - it blocks a failing report once per agent, then lets the stop through; an internal error, a slow git or a spent budget never holds a stop.
+// class: advisory - it blocks a failing report once per agent, then lets the stop through; an internal error never holds a stop, and a slow
+// git or a spent budget holds one only over a claim whose repository was still to be looked into.
 // SubagentStop hook for the `worker` subagent: checks the final reply against the contract of agents/worker.md (Report): the
 // worker-report fence is there and parses (parse-report.mjs), and files_changed matches the git delta of the repos the worker wrote.
 // - Pass: nothing on stdout, exit 0.
@@ -18,7 +19,7 @@
 // that no claim names exactly and no scratch entry names. Only W and D together are attributed to the worker: D also holds other sessions' changes.
 // Shell writes (`>`, `>>`, `tee`) are only guessed from the command text, so they are never charged: a file changed that way and left out of
 // files_changed passes. When git or the transcript cannot be read, or the time budget is spent, the attest is skipped (could-not-check) and the parse
-// verdict is still answered.
+// verdict is still answered. The one exception is the later look into the repository of a claimed path: failing there leaves that claim an error.
 // Counters and the marks of the decision lines live in the guard state of the session (withState), keys `worker-report:*` only. One run
 // line (logs/runs.jsonl) per call, on exit: verdict, attest, errors (a count) and, when a line lacked, lacks (the rules). It never holds report
 // text or paths.
@@ -46,9 +47,10 @@ const deadline = Math.floor(Date.now() - performance.now()) + (Number(process.en
 let input;
 let verdict = 'error';
 let attest = 'not-run';
+let why; // the fixed text of a check that was not made
 let errorCount = 0;
 let lacks = [];
-process.on('exit', () => logRun('worker-report', { session: input?.session_id, toolUseId: null, ms: Math.round(performance.now()), verdict, attest, errors: errorCount, ...(lacks.length ? { lacks } : {}) }));
+process.on('exit', () => logRun('worker-report', { session: input?.session_id, toolUseId: null, ms: Math.round(performance.now()), verdict, attest, errors: errorCount, ...(why ? { why } : {}), ...(lacks.length ? { lacks } : {}) }));
 
 class CouldNotCheck extends Error {}
 const slash = (p) => p.replaceAll('\\', '/');
@@ -104,7 +106,7 @@ function knownFailures(text) {
 // Paths `git status` shows changed in a repo, as { absolute path (its pathKey) -> path relative to the repo top }.
 function changedIn(top, bin) {
   const r = git(top, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], gitOptions(bin));
-  if (r.error || r.status !== 0) throw new CouldNotCheck('git status failed');
+  if (r.error || r.status !== 0) throw new CouldNotCheck(r.why ?? 'git status failed');
   const changed = new Map();
   const entries = r.stdout.split('\0');
   for (let i = 0; i < entries.length; i++) {
@@ -136,16 +138,16 @@ function attestFiles(report, cwd, transcript) {
     let wrote;
     try { wrote = writtenFiles(transcript, cwd); } catch { throw new CouldNotCheck('the transcript cannot be read'); }
     const tops = new Map();
-    for (const dir of new Map([cwd, ...wrote.dirs].map((d) => [pathKey(d), d])).values()) {
-      const repo = repoOf(dir, gitOptions(bin));
-      if (repo.failed) throw new CouldNotCheck('git repo discovery failed');
-      if (repo.top) tops.set(pathKey(repo.top), repo.top);
-    }
     const changed = new Map();
     const topOf = new Map();
-    for (const top of tops.values()) {
+    const look = (dir) => {
+      const { failed, top } = repoOf(dir, gitOptions(bin));
+      if (failed) throw new CouldNotCheck('git repo discovery failed');
+      if (!top || tops.has(pathKey(top))) return;
+      tops.set(pathKey(top), top);
       for (const [file, rel] of changedIn(top, bin)) { changed.set(file, rel); topOf.set(file, top); }
-    }
+    };
+    for (const dir of new Map([cwd, ...wrote.dirs].map((d) => [pathKey(d), d])).values()) look(dir);
 
     const errors = [];
     const listed = report.fields.files_changed.includes('none') ? [] : report.fields.files_changed;
@@ -172,7 +174,17 @@ function attestFiles(report, cwd, transcript) {
     const inRepo = (file) => [...tops.keys()].some((top) => under(file, top));
     for (const { claim, paths } of claims) {
       const inside = paths.filter(inRepo);
-      if (inside.length && !inside.some((p) => [...changed.keys()].some((c) => under(c, p)))) errors.push(`files_changed lists ${claim} but git shows no change in it`);
+      const shows = () => inside.some((p) => [...changed.keys()].some((c) => under(c, p)));
+      if (!inside.length || shows()) continue;
+      // The status of a repository does not look into its submodules: a claimed one is asked as the repository it is. Git answers
+      // no status inside a `.git` folder, so nothing is asked there. A look that cannot be made, or finds no time, shows no change:
+      // the claim keeps its error. Giving up the whole check here would drop the errors of every other claim with it.
+      for (const p of inside) {
+        try {
+          if (fs.existsSync(p) && !p.split(path.sep).includes('.git')) look(fs.statSync(p).isDirectory() ? p : path.dirname(p));
+        } catch (e) { if (!(e instanceof CouldNotCheck)) throw e; }
+      }
+      if (!shows()) errors.push(`files_changed lists ${claim} but git shows no change in it`);
     }
     const norm = (s) => sameDir(slash(s));
     const scratch = norm(String(report.fields.scratch ?? ''));
@@ -186,7 +198,7 @@ function attestFiles(report, cwd, transcript) {
     }
     return { errors, state: errors.length ? 'failed' : 'ok', files: [...filesOf(changed, claims, listed), ...leftOut] };
   } catch (e) {
-    if (e instanceof CouldNotCheck) return { errors: [], state: 'could-not-check' };
+    if (e instanceof CouldNotCheck) return { errors: [], state: 'could-not-check', why: e.message };
     throw e;
   }
 }
@@ -316,6 +328,7 @@ try {
       if (report.ok) {
         const checked = attestFiles(report, input.cwd, input.agent_transcript_path);
         attest = checked.state;
+        why = checked.why;
         errors.push(...checked.errors);
         changed = checked.files;
       }

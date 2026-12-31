@@ -1539,6 +1539,39 @@ test('audits: tier-file is written by the hook from the folder of the session th
   assert.deepEqual([lines[0], lines.at(-2)], [`TIER low candidate ${named.git.docs}`, `repo ${slashed(named.git.folder)} base ${named.git.base}`]);
 });
 
+test('audits: tier-file of a range that moves a submodule runs no command of the repository', (t) => {
+  const w = upkeep(t, { rows: [shippedRow('0000000')] });
+  const git = repository(w);
+  const at = (folder, ...args) => {
+    const r = spawnSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: folder, encoding: 'utf8', env: { ...process.env, ...git.env } });
+    ran(r);
+    return r.stdout.trim();
+  };
+  const sm = path.join(git.folder, 'sm');
+  fs.mkdirSync(sm);
+  at(sm, 'init', '--quiet');
+  const move = (text) => {
+    put(path.join(sm, 'a.txt'), text);
+    at(sm, 'add', 'a.txt');
+    at(sm, 'commit', '--quiet', '-m', text);
+    at(git.folder, 'add', 'sm');
+    at(git.folder, 'commit', '--quiet', '-m', text);
+    return at(git.folder, 'rev-parse', 'HEAD');
+  };
+  const base = move('one');
+  const sha = move('two');
+  boardFile(w.dir, [shippedRow(sha)]);
+  fs.appendFileSync(path.join(w.dir, 'metrics', 'ledger.jsonl'), `${JSON.stringify(taskRow({ base, risk: 'normal' }))}\n`);
+  report(w, 'T1-validator.md', gate('PASS', sha));
+  const mark = path.join(w.base, 'monitor.ran');
+  at(git.folder, 'config', 'core.fsmonitor', `echo ran >> '${slashed(mark)}'`);
+  ran(w.stop({ ...gitIn(w, [git.folder]), env: git.env }), 0);
+  assert.match(fs.readFileSync(tierPath(w), 'utf8'), /^TIER \w+ candidate /);
+  assert.ok(!fs.existsSync(mark), 'the repository ran its own command');
+  at(git.folder, 'status', '--porcelain');
+  assert.ok(fs.existsSync(mark), 'the control: git alone runs it');
+});
+
 test('audits: tier-file is quiet for a task whose row names no single delivered commit', (t) => {
   for (const cell of ['note', `delivered: ${SHA}${SHA.slice(0, 24)}`, `delivered: ${SHA}, delivered: ${OTHER}`, 'delivered: 0123456 and delivered: 0123456', 'delivered: abc123']) {
     const w = upkeep(t, { rows: [`| T1 Export | done | \`npm test\` | ${cell} | 2000-01-01 |`], ledger: [taskRow({ base: OTHER })] });

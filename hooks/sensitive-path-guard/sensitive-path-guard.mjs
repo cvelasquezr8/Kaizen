@@ -13,6 +13,7 @@ import { runGuard } from '../lib/guard-core.mjs';
 import { parse } from '../lib/shell-parse.mjs';
 import { enablePathCache, isInside, normalizePath, sensitiveKind } from '../lib/path-policy.mjs';
 import { tokenClass } from '../lib/token-shapes.mjs';
+import { SAFE, SAFE_ENV } from '../lib/safe-git.mjs';
 
 enablePathCache(); // a guard process lives for one tool call, so the cache cannot go stale across calls; it skips the repeated realpath of shared prefixes
 
@@ -79,7 +80,7 @@ function sensitiveInside(root, globs, skipDirs, walkEnd, deadline) {
 
 // The Grep tool runs ripgrep, which skips what .gitignore lists; shell grep does not.
 function notIgnored(root, rels, deadline = Infinity) {
-  const r = spawnSync('git', ['check-ignore', '-z', '--stdin'], { cwd: root, input: rels.join('\0'), encoding: 'utf8', timeout: Math.max(1, Math.min(2000, deadline - Date.now())) });
+  const r = spawnSync('git', [...SAFE, 'check-ignore', '-z', '--stdin'], { cwd: root, env: { ...process.env, ...SAFE_ENV }, input: rels.join('\0'), encoding: 'utf8', timeout: Math.max(1, Math.min(2000, deadline - Date.now())) });
   const ignored = r.status === 0 ? new Set(r.stdout.split('\0')) : new Set(); // not a repository or a git failure: nothing counts as ignored
   return rels.filter((p) => !ignored.has(p));
 }
