@@ -675,6 +675,45 @@ test('an owner hatch (ownerOverCap and a hatchValid that demands the owner words
   }
 });
 
+test('ownerQuote: a complete quoted text of three or more whole characters, with a letter or a digit, that is no placeholder', () => {
+  const taken = [
+    'the owner said "yes"',
+    'the owner said \u201cyes\u201d',
+    '"Go ahead and push it, that is fine."',
+    'the owner said "don\'t wait, do it"',
+    'the owner said "s\u00ed, ambas"',
+    'the owner said "\u53ef\u4ee5\u63a8\u9001"', // Chinese: go ahead and push
+    'the owner said "\u{2000B}\u{2000B}\u{2000B}"',
+    'the owner said "123"',
+    'after the review the owner wrote "push it" in the chat',
+    'the owner said "ok" and later "go on"',
+    'the owner said "<b> is the one"',
+    'the owner said "push it\u201d',
+    'the owner said \u201cpush it"',
+  ];
+  const refused = [
+    'the owner said yes',
+    'the owner said "ok"',
+    'the owner said "ok" and "no"',
+    'the owner said \u201cok\u201d and \u201cno\u201d',
+    'the owner said "ok" and \u201cno\u201d',
+    'the owner said "   "',
+    'the owner said "  ok  "',
+    'the owner said "\u{2000B}\u{2000B}"', // two characters, four code units
+    'the owner said "..."',
+    'the owner said "<owner words>"',
+    'the owner said \u201c<owner words>\u201d',
+    'the owner said " <reason> "',
+    'the owner said "yes',
+    'the owner said \u201dyes\u201c',
+  ];
+  assert.deepEqual(taken.filter((r) => !guardCore.ownerQuote(r)), [], 'refused, and it should be taken');
+  assert.deepEqual(refused.filter((r) => guardCore.ownerQuote(r)), [], 'taken, and it should be refused');
+  const started = performance.now();
+  for (const mark of ['"', '\u201c', '\u201d', '<', ' ']) assert.equal(guardCore.ownerQuote(mark.repeat(100_000)), false);
+  assert.ok(performance.now() - started < 1000, 'a long line is read in linear time');
+});
+
 test('an allowlist match is allowed at the cap and at the ceiling and counts toward neither', () => {
   const allow = [{ guard: 'fixture-guard', rule: 'allowable', match: '^docs/', reason: 'owner reviewed docs' }];
   const home = perRuleHome('enforce', undefined, { allow });

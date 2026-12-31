@@ -471,7 +471,7 @@ test('a literal-PID kill inside wsl names the owner allow line as the way out, a
   }
 });
 
-test('an owner allow line for push or force-push stays braked after three strikes; only process-kill sets ownerOverCap', async () => {
+test('an owner allow line for push or force-push stays braked after three strikes: neither rule sets ownerOverCap', async () => {
   for (const [rule, cmd] of [['push', 'git push origin main'], ['force-push', 'git push --force origin main']]) {
     const r = await send(`# kaizen-allow ${rule}: "owner said yes"\n${cmd}`, { state: { denies: 3, hits: { [`danger-guard|main|${rule}`]: 3 } } });
     assert.equal(r.decision?.permissionDecision, 'deny', rule);
@@ -2052,4 +2052,15 @@ test('owner words: every other rule answers an allow line with no quotes as it d
     if (answer === 'deny') assert.equal(problem(results[i], 'deny', rule), '', rule);
     else assert.deepEqual([results[i].status, results[i].stdout, rowsOf(results[i], rule)], [0, '', [answer]], rule);
   });
+});
+
+test('owner words: a quoted allow line passes the repeat limit and the ceiling, one with no quotes does not', async () => {
+  for (const [rule, command] of OWNER_CASES) {
+    for (const [state, braked] of [[{ denies: 10, hits: { [`danger-guard|main|${rule}`]: 10 } }, 'deny'], [{ denies: 25, hits: {} }, 'ask']]) {
+      taken(await send(allowLine(rule, 'the owner said "go on"', command), { state }), rule, `${rule} ${braked}`);
+      for (const reason of ['the owner said so', '"<owner words>"']) {
+        assert.equal(problem(await send(allowLine(rule, reason, command), { state }), braked, rule), '', `${rule} ${braked} ${reason}`);
+      }
+    }
+  }
 });

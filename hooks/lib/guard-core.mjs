@@ -92,8 +92,21 @@ export function parseHatch(command) {
 // A hatch reason is free text typed into a command, so a pasted token must never reach the log.
 const hatchText = (reason) => { const cls = tokenClass(reason); return cls ? `[redacted:${cls}]` : reason.slice(0, HATCH_LOG_MAX); };
 
-// A hatch reason that quotes the owner's words ("..." or curly quotes), for a rule that needs the owner's say-so.
-export const ownerQuote = (reason) => /["\u201c][^"\u201d]{3,}["\u201d]/.test(reason);
+// A hatch reason that quotes the owner's words ("..." or curly quotes), for a rule that needs the owner's say-so. The pairs
+// are read from the left and each is used up, so what stands between two quotes is no quote. A straight and a curly mark
+// pair only when there is no pair of one kind. No alternative can scan a long line twice.
+const SAME_MARKS = /"([^"]*)"|\u201c([^\u201c\u201d]*)\u201d/g;
+const MIXED_MARKS = /["\u201c][^"\u201d]*(?:["\u201d]|$)/g;
+// Three whole characters or more with a letter or a digit, and not the `<...>` of the form that a refusal shows.
+const holdsWords = (quoted) => {
+  const text = quoted.trim();
+  return [...text].length >= 3 && /[\p{L}\p{N}]/u.test(text) && !/^<[^<>]*>$/.test(text);
+};
+export const ownerQuote = (reason) => {
+  let quoted = [...reason.matchAll(SAME_MARKS)].map((m) => m[1] ?? m[2]);
+  if (!quoted.length) quoted = (reason.match(MIXED_MARKS) ?? []).filter((m) => /.["\u201d]$/s.test(m)).map((m) => m.slice(1, -1));
+  return quoted.some(holdsWords);
+};
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 

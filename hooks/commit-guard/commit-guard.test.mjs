@@ -371,7 +371,7 @@ test('a commit after a git init in a folder that does not exist yet gets the sam
 });
 
 // What the other commits of the command raise must still count: without it, retries never reach the cap and a later hatch
-// would get through. The order of the commits does not matter.
+// with no quotes would get through. The order of the commits does not matter.
 test('a refusal for a missing folder still counts the findings of the other commits of the command', async () => {
   const earlier = 'git commit --allow-empty -m "fix: as agreed"';
   const refusing = 'git init new-dir && git -C new-dir commit --allow-empty -m "feat: x"';
@@ -1869,6 +1869,38 @@ test('owner words: every other rule answers an allow line with no quotes as it d
     if (answer === 'deny') assert.equal(problem(results[i], 'deny', rule), '', rule);
     else assert.deepEqual([results[i].status, results[i].stdout, rowsOf(results[i], rule)], [0, '', [answer]], rule);
   });
+});
+
+test('owner words: a quoted allow line passes the repeat limit and the ceiling, one with no quotes does not', async () => {
+  for (const [rule, command, opts] of OWNER_CASES) {
+    for (const [state, braked] of [[{ denies: 10, hits: { [`commit-guard|main|${rule}`]: 10 } }, 'deny'], [{ denies: 25, hits: {} }, 'ask']]) {
+      const at = (reason) => {
+        const home = fs.mkdtempSync(path.join(root, 'home-'));
+        fs.mkdirSync(path.join(home, 'state'));
+        fs.writeFileSync(path.join(home, 'state', `guards-s${n + 1}.json`), JSON.stringify(state)); // send names its session s<n + 1>
+        return send(allowLine(rule, reason, command), { ...opts, home });
+      };
+      const quoted = await at('the owner said "go on"');
+      assert.deepEqual([quoted.status, quoted.stdout, rowsOf(quoted, rule)], [0, '', ['allow']], `${rule} ${braked}`);
+      for (const reason of ['the owner said so', '"<owner words>"']) {
+        assert.equal(problem(await at(reason), braked, rule), '', `${rule} ${braked} ${reason}`);
+      }
+    }
+  }
+});
+
+test('owner words: the refusal of unapproved-work shows the quoted form, and its quoted line still meets the limit of refusals', async () => {
+  const commit = 'git commit -m "feat: x"';
+  const home = fs.mkdtempSync(path.join(root, 'home-'));
+  const call = (line) => send('', { home, approved: null, raw: { hook_event_name: 'PreToolUse', session_id: 'brake', cwd: REPO, tool_name: 'Bash', tool_input: { command: line } } });
+  const first = await call(commit);
+  assert.equal(problem(first, 'deny', 'unapproved-work'), '');
+  assert.ok(first.decision.permissionDecisionReason.includes('# kaizen-allow unapproved-work: "<owner words>"'));
+  assert.doesNotMatch(first.decision.permissionDecisionReason, /<reason>/);
+  await call(commit);
+  const third = await call(allowLine('unapproved-work', 'the owner said "go on"', commit));
+  assert.equal(problem(third, 'deny', 'unapproved-work'), '');
+  assert.match(third.decision.permissionDecisionReason, /unapproved-work 3 or more times/);
 });
 
 // ---- an approval that is only a title, in a session that named an item ----
