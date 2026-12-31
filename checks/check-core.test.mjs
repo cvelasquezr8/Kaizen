@@ -195,3 +195,25 @@ test('a copy without the store of project skills, scripts and hooks fails rule 3
 test('a copy without repetition inside one project as a signal fails rule 3', () => {
   failsRule3('- The improvement loop runs only on a signal', (l) => l.replace(/; inside one project also[^.]*/, ''), 'inside one project also something that repeats there');
 });
+
+// A copy whose memory bullet about save conflicts is replaced whole by `bullet`.
+function rootWithConflictsBullet(bullet) {
+  return rootWith((lines) => {
+    const i = lines.findIndex((l) => l.includes('Judge memory-save conflicts'));
+    assert.ok(i >= 0, 'CORE.md has the save conflicts bullet');
+    lines[i] = bullet;
+  });
+}
+
+test('a copy that asks for no session summary passes', () => {
+  const r = check(rootWithConflictsBullet('- Judge memory-save conflicts in the same turn. (guidance)'));
+  assert.equal(r.code, 0, r.out);
+});
+
+test('a copy that does not judge save conflicts in the same turn fails rule 3', () => {
+  const r = check(rootWithConflictsBullet('- Judge memory-save conflicts later. (guidance)'));
+  assert.equal(r.code, 1, r.out);
+  assert.equal(r.failed.length, 1, r.out);
+  assert.match(r.failed[0], /^FAIL 3 required phrases/);
+  assert.ok(r.out.includes('Memory and brain: "in the same turn"'), r.out);
+});

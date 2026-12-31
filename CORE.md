@@ -66,7 +66,7 @@ Pick one lane per request. Name it in one line before acting (`Kaizen: Answer`, 
 
 ## Memory and brain
 - Keep memory always in sync (Engram): save after every decision, finding, task close or handoff. One memory project per workspace. Mirror the full task document and refresh the mirror at every task transition and at session close. (not yet practiced)
-- Write a session summary before saying done. Judge memory-save conflicts in the same turn. (not yet practiced)
+- Judge memory-save conflicts in the same turn. (guidance)
 - Resolve the memory project before the first memory read and fail closed (`method/brain.md`, Memory project). A memory save never replaces the final answer, and a memory failure never blocks it. (not yet practiced)
 - Start and resume: before working, always consult memory, the item folder and the brain when one exists. When a work item or topic is named, search memory and its log first and state in one line where it stopped before acting. Before ending a session that touched it, log the next step and save memory. (in part)
 - Docs first, code second: answer from the item folder docs (and the brain when one exists) and follow their citations; open code only for what they lack or to verify before editing (guidance).

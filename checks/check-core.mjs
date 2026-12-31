@@ -74,7 +74,7 @@ const required = {
     "do not start the work", "heaviest processes", "one test suite at a time", "Never poll", "watchdog",
     "announces a session change", "90% of the 5-hour usage quota", "96% of the weekly quota", "exact resume point"],
   "Memory and brain": ["Engram", "always in sync", "One memory project per workspace", "refresh the mirror at every task transition",
-    "Write a session summary before saying done", "in the same turn", "state in one line where it stopped before acting",
+    "in the same turn", "state in one line where it stopped before acting",
     "log the next step and save memory", "Docs first, code second", "works the same without a brain", "technical doc",
     "business-logic doc", "domain axes"],
   Code: ["CRLF line endings", "`*.sh`", "`.husky/*`", "Smallest complete change", "Never cut validation, error handling or security",
