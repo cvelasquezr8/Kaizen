@@ -51,8 +51,6 @@ import { fileURLToPath } from 'node:url';
 
 const MEM_SAVE = 'mcp__engram__mem_save';
 const MEM_SUMMARY = 'mcp__engram__mem_session_summary';
-// The save of the Engram command, as a command of its own and not as words inside another one.
-const ENGRAM_SAVE = /(?:^|[;&|])[ \t]*engram(?:\.exe)?[ \t]+save(?![\w-])/m;
 const EDIT_TOOLS = ['Edit', 'MultiEdit', 'Write'];
 // For the close rules: the calls that start a session, as a launch of a worker does, and those that read the memory.
 const START_SESSION = /(^|__)start_session$/;
@@ -126,7 +124,8 @@ const shellResults = [];
 const statusEdits = new Map();
 const lastEditAt = new Map();
 let lastSave = -1;
-// For the close rules: the memory saves this session made itself, by call, with the place of each.
+// For the close rules: the calls of this session that may have saved a memory, by call: { pos }, or the shell run, whose
+// command says whether it did.
 const ownSaves = new Map();
 // The session rules, asked below of a session with an item; not loaded where they ask nothing.
 let sessionRules, sessionRead, sessionLost;
@@ -179,8 +178,11 @@ try {
       }
       if (item?.type === 'tool_result') {
         if (!foreign && shellCalls.has(item.tool_use_id)) shellResults.push({ at: shellCalls.get(item.tool_use_id), content: item.content });
-        // A launch that failed launched no worker, and a save that failed saved nothing.
-        if (item.is_error) { launches.delete(item.tool_use_id); ownSaves.delete(item.tool_use_id); }
+        // A launch that failed launched no worker, and a save that failed saved nothing; of a shell call that failed only the
+        // last command is known to have failed.
+        const save = ownSaves.get(item.tool_use_id);
+        if (item.is_error && save) save.failed = true;
+        if (item.is_error) launches.delete(item.tool_use_id);
         else if (memoryCalls.has(item.tool_use_id)) memoryAnswers.push(memoryCalls.get(item.tool_use_id));
         memoryCalls.delete(item.tool_use_id);
         const edit = editById.get(item.tool_use_id);
@@ -198,10 +200,10 @@ try {
         if (!foreign) ownSkills.add(skill);
       }
       const cwd = typeof entry.cwd === 'string' ? entry.cwd : undefined;
-      let shell;
+      let shell, run;
       if (item.name === 'Bash' || item.name === 'PowerShell') {
         shell = String(item.input?.command);
-        const run = { command: shell, cwd, tool: item.name, foreign, at: Date.parse(entry.timestamp), pos };
+        run = { command: shell, cwd, tool: item.name, foreign, at: Date.parse(entry.timestamp), pos, line: i + 1 };
         shellRuns.push(run);
         newRuns.push(run);
         if (item.id && !foreign) shellCalls.set(item.id, i);
@@ -224,15 +226,14 @@ try {
         const key = path.resolve(input.cwd ?? '.', file);
         statusEdits.set(key, [...(statusEdits.get(key) ?? []), ...pieces.map((p) => p.written)]);
         lastEditAt.set(key, pos);
-        const edit = { key, pieces, foreign, at: Date.parse(entry.timestamp), pos };
+        const edit = { key, pieces, foreign, at: Date.parse(entry.timestamp) };
         boardEdits.push(edit);
         newEdits.add(edit);
         if (item.id) editById.set(item.id, edit);
       } else {
-        const saved = item.name === MEM_SAVE || isFallbackSave(item);
-        if (saved) lastSave = pos;
+        if (item.name === MEM_SAVE || isFallbackSave(item)) lastSave = pos;
         // The close rules also take a session summary and the command of Engram for a save; the last block does not.
-        if (!foreign && (saved || item.name === MEM_SUMMARY || ENGRAM_SAVE.test(shell ?? ''))) ownSaves.set(item.id || pos, pos);
+        if (!foreign && (item.name === MEM_SAVE || item.name === MEM_SUMMARY || /engram|memory-fallback/i.test(shell ?? ''))) ownSaves.set(item.id || pos, { ...run, pos });
       }
     }
   });
@@ -795,13 +796,14 @@ async function metricsStep() {
         const edits = boardEdits.filter((e) => !e.failed && realOrNull(path.dirname(e.key)) === real);
         const turned = turnedDone(board, cols, idOf, edits);
         const item = { place, cols, ledger, turned, turnedNew: turnedDone(board, cols, idOf, edits.filter((e) => newEdits.has(e))), ids: [],
-          // For the close rules and the close steps: when each reopened task was seen open again, and the rows the edits turned
-          // done, of this session or of copies of another, between the first and the last moment a write counts and after a time.
-          reopened: baseline.reopened, turnedBy: (until, foreign, from, after) => turnedDone(board, cols, idOf, edits.filter((e) => Boolean(e.foreign) === foreign && !(e.at < from || e.at > until) && (after === undefined || e.at > after))) };
+          // For the close rules: when each reopened task was seen open again, and the rows this session itself turned done,
+          // of all its edits or of those after a time, and those a copied edit turned between two times.
+          reopened: baseline.reopened, ownTurned: (after) => turnedDone(board, cols, idOf, edits.filter((e) => !e.foreign && (after === undefined || e.at > after))),
+          othersTurned: (from, until) => turnedDone(board, cols, idOf, edits.filter((e) => e.foreign && e.at >= from && e.at <= until)) };
         judged.push(item);
         // The calls of this item alone: every one for the named rule, the shell commands for the closer mode.
         const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
-        const [named, commands] = closer ? [[], steps.runsOfItem(shellRuns, place, allItems, itemNames)] : [ofItem(work), []];
+        const [named, commands] = closer ? [[], ofItem(shellRuns)] : [ofItem(work), []];
         for (const [id, doneRows] of done) {
           if (!inScope(id, { count: doneRows, baseline, ledger })) continue;
           item.ids.push(id);
@@ -810,7 +812,7 @@ async function metricsStep() {
           if (!gaps.length) continue;
           // How the session owns the row: without the transcript nothing says who worked on it.
           let owned = 'unknown';
-          if (!transcriptError && closer) owned = steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned: item.turnedBy, commands }) ? 'closed' : 'none';
+          if (!transcriptError && closer) owned = steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }) ? 'closed' : 'none';
           else if (!transcriptError) owned = turned.has(id) ? 'edit' : namedIn(named, id) ? 'named' : 'none';
           const refused = gate.mode !== 'log' && owned !== 'none' && owned !== 'unknown';
           // A row the session is asked about that lacks its measure alone is measured by the hook. Without its close row it
@@ -889,6 +891,19 @@ function runRecords(plan) {
     .filter((record) => recordedPlan(record) === path.basename(plan));
 }
 
+// The ids of a judged item that this session itself closed, for the close rules. As the close steps tell it, from the writes
+// of this session alone (writes: its shell runs as the rules read them). A failed shell call still counts: a compound command
+// can write the board and fail after it. For a task seen open again only the writes made after that count.
+function closedOf(steps, { place, ledger, ids, reopened, ownTurned }, writes) {
+  const commandsOf = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
+  const every = { commands: commandsOf(writes), turned: ownTurned() };
+  return ids.filter((id) => {
+    const after = Object.hasOwn(reopened, id) ? Date.parse(reopened[id]) : undefined;
+    const written = after === undefined ? every : { commands: commandsOf(writes.filter((run) => run.at > after)), turned: ownTurned(after) };
+    return steps.closedBySession({ id, word: wordOf(id), ledger: steps.closesOf(ledger, id, after), start: ownStartedAt, ...written });
+  });
+}
+
 // The ids whose row, as an edit wrote it, said done: what the last block asks for.
 function doneByEdit(text, cols, pieces) {
   const ids = new Set();
@@ -903,15 +918,16 @@ function doneByEdit(text, cols, pieces) {
   return ids;
 }
 
-// Those of an item: the close rules of a task closed through the shell do not ask for them a second time.
+// Those of an item, from the edits that did not fail: the close rules of a task closed through the shell do not ask for them a
+// second time.
 function askedAfterEdit(place) {
   const ids = new Set();
-  for (const [file, pieces] of statusEdits) {
-    if (realOrNull(path.dirname(file)) !== place.real) continue;
+  for (const { key, pieces, failed } of boardEdits) {
+    if (failed || realOrNull(path.dirname(key)) !== place.real) continue;
     let text;
-    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    try { text = fs.readFileSync(key, 'utf8'); } catch { continue; }
     const cols = findColumns(text);
-    if (cols) for (const id of doneByEdit(text, cols, pieces)) ids.add(id);
+    if (cols) for (const id of doneByEdit(text, cols, pieces.map((p) => p.written))) ids.add(id);
   }
   return ids;
 }
@@ -924,20 +940,20 @@ const refusedByRule = [];
 async function rulesStep() {
   if (transcriptError || !judged.length) return;
   try {
-    const { askRules, sessionFacts, writingText } = await import('./close-rules.mjs');
+    const { askRules, placeOfSave, sessionFacts, writingText } = await import('./close-rules.mjs');
     const steps = await import('../../tools/compliance/close-steps.mjs');
     // An escaped blank is read as a blank, so that an item name written that way is its name.
-    const writes = shellRuns.map((run) => ({ ...run, command: writingText(run.command, run.tool).replaceAll('\\ ', ' ') }));
+    const writes = shellRuns.filter((run) => !run.foreign).map((run) => ({ ...run, command: writingText(run.command, run.tool).replaceAll('\\ ', ' ') }));
     const items = sessionItems.map((place) => {
       const item = judged.find((j) => j.place === place);
       if (!item) return place;
-      const runs = steps.runsOfItem(writes, place, allItems, itemNames);
-      const closedAt = steps.closedPlaces({ ...item, runs, start: ownStartedAt, wordOf });
-      return { ...place, cols: item.cols, ledger: item.ledger, closed: [...closedAt.keys()], closedAt, edited: askedAfterEdit(place) };
+      const closedAt = steps.closedPlaces({ ...item, runs: steps.runsOnBoardOf(shellRuns, place, itemNames), start: ownStartedAt,
+        editedByOthers: (id, from, until) => item.othersTurned(from, until).has(id) });
+      return { ...place, cols: item.cols, ledger: item.ledger, closed: closedOf(steps, item, writes), closedAt, edited: askedAfterEdit(place) };
     });
     const session = sessionFacts({
       skillsUsed: ownSkills, startedAt: ownStartedAt, launches: [...launches.values()], memoryAnswers, cwd: input.cwd,
-      savedAt: Math.max(-1, ...ownSaves.values()),
+      savedAt: [...ownSaves.values()].reduce((last, call) => Math.max(last, placeOfSave(call)), -1),
       shellRuns: shellRuns.filter((run) => !run.foreign).map(({ command, cwd, tool }) => ({ command, cwd, tool })),
     });
     const { refusals: found, refused, lines } = askRules({ items, session, sessionId: judgedAs(false).session, refusing: input.stop_hook_active !== true });
@@ -960,12 +976,13 @@ async function closeStepLines() {
     const steps = await import('../../tools/compliance/close-steps.mjs');
     const tool = path.join(hookRoot, 'tools', 'run-validator', 'run-validator.mjs');
     const tasks = [];
-    for (const { place, cols, ledger, turnedBy, turnedNew, ids } of judged) {
+    for (const { place, cols, ledger, turned, turnedNew, ids } of judged) {
       const { dir } = place;
-      const runs = steps.runsOfItem(shellRuns, place, allItems, itemNames);
-      const closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned: turnedBy, commands: runs }));
+      const ofItem = (runs) => steps.commandsOfItem(runs, place, allItems, itemNames);
+      const commands = ofItem(shellRuns);
+      const closed = ids.filter((id) => steps.closedBySession({ id, word: wordOf(id), ledger, start: startedAt, turned, commands }));
       if (!closed.length) continue;
-      const added = steps.commandsOfItem(newRuns, place, allItems, itemNames);
+      const added = ofItem(newRuns);
       const fresh = closed.filter((id) => steps.wroteDone({ id, word: wordOf(id), turned: turnedNew, commands: added }));
       const { findPlans, planOfItem } = await import('../../tools/run-validator/run-validator.mjs');
       const states = cols.rows.map((c) => plain(c[cols.state] ?? '').replace(/[^A-Za-z]/g, '').toLowerCase());

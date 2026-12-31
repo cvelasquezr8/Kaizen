@@ -2,7 +2,8 @@
 // RULES is the table, one entry for each proof: { name, serves, scope?, due(task), missing(task), command(task) }.
 //   name     the rule, also listed under close-check in ../lib/hook-rules.json
 //   serves   the id of the function the rule serves, as F29
-//   scope    'closed' (default): the tasks this session closed, inside the metrics baseline. 'started': the tasks this session
+//   scope    'closed' (default): the tasks this session closed, inside the metrics baseline. 'shell': those it plainly closed
+//            through the shell, each with its closedAt. 'started': the tasks this session
 //            launched a tagged worker for, whatever their state and the baseline.
 //   due      whether the rule applies to the task
 //   missing  a falsy value when the proof is there, else the text of what is missing
@@ -12,8 +13,8 @@
 // is done here for a rule is to turn line ends and other control characters into a blank.
 // The task a rule gets: { id, dir, name, cells, cols, ledger, states, session, kept, gaps }: the cells of its board row and the
 // columns of the board, the ledger rows of the item, the states of all rows, and for a task this session closed its compliance
-// gaps (reread() drops them after a file they are computed from is written), closedAt, the place in the transcript of the
-// last call of this session that closed it (none for a task with no close row), and edited, whether the hook already asks
+// gaps (reread() drops them after a file they are computed from is written), closedAt, { place, line,
+// minutes } of the last shell call of this session that plainly wrote its row (see closedPlaces), if any, and edited, whether the hook already asks
 // for it after an edit of the board by the file tools. kept: { get(key), set(key, value) } keeps what a rule found for the next Stops of the session. session (see
 // sessionFacts) holds only what this session did, with no call copied from another one: { skillsUsed, shellRuns, startedAt,
 // workerStarts: [{ id, at }], memoryReads: [{ tool, at }], savedAt, the place of the last memory save, gitFolders }. A folder where git ran inside WSL
@@ -309,7 +310,7 @@ function hasPanel(task) {
   return (names.includes('panel') && gated('panel')) || names.filter((name) => name.startsWith('panel-') && isLensReport(name)).filter(gated).length >= 3;
 }
 
-// A task this session closed that has a close row and is not already asked for after an edit of the board.
+// A task this session plainly closed through the shell and that is not already asked for after an edit of the board.
 const claimedByShell = (task) => !task.edited && task.closedAt !== undefined;
 
 export const RULES = [
@@ -433,6 +434,7 @@ export const RULES = [
   {
     name: 'reports',
     serves: 'F41',
+    scope: 'shell',
     due: claimedByShell,
     // The names a report may have are the business of the compliance check alone.
     missing: (task) => {
@@ -444,8 +446,9 @@ export const RULES = [
   {
     name: 'memory-save',
     serves: 'F59',
+    scope: 'shell',
     due: claimedByShell,
-    missing: ({ session, closedAt }) => !(session.savedAt >= closedAt) && 'a memory save after the call that closed it',
+    missing: ({ session, closedAt }) => !(session.savedAt >= closedAt.place) && 'a memory save after the call that closed it',
     command: () => 'call mem_save, or the save of tools/memory-fallback when the memory server is missing',
   },
 ];
@@ -545,6 +548,29 @@ function searchesMemory({ command, tool }) {
   }
 }
 
+// The place of the last memory save of a call, on the scale of closedPlaces: the call, then the command in it; -1 with none. A
+// save that may not have run still counts, as one that is missed asks for a second one; only one behind `||` stands before
+// what it stands in for, and the last command of a call that failed saved nothing. call: { pos, failed }, and for a shell run
+// also { command, tool }.
+export function placeOfSave({ pos, failed, command, tool }) {
+  if (command === undefined) return failed ? -1 : pos;
+  let commands;
+  try {
+    ({ commands } = parse(command, shellOf(tool)));
+  } catch {
+    return failed ? -1 : pos + 1;
+  }
+  // The program by its name or path, behind a runner, or a variable of the shell in a call that names it.
+  const saves = ({ name, argv }, nth) => {
+    const at = argv.findIndex((word) => /(?:^|[\\/])(?:engram(?:\.exe)?|memory-fallback\.mjs)$|^\$\{?\w+\}?$/i.test(word));
+    return (at === 0 || (at > 0 && ['node', 'rtk', 'timeout'].includes(name))) && argv.slice(at + 1).find((word) => !word.startsWith('-')) === 'save'
+      && !(failed && nth === commands.length - 1);
+  };
+  const last = commands.findLastIndex(saves);
+  if (last < 0) return -1;
+  return pos + (last + (commands[last - 1]?.op === '||' ? -0.5 : 1)) / (commands.length + 1);
+}
+
 // A heredoc: the line that opens it, split around `<<`, its body and the closing word.
 const HEREDOC = /^([^\r\n]*?)(?<!<)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)(?!\w)\2([^\r\n]*)\r?\n[\s\S]*?^[ \t]*\3\r?$/gm;
 // The command of a heredoc that copies its body, a write of it into a markdown file, and the name of the board.
@@ -617,7 +643,7 @@ function taskOf({ dir, name, cols, ledger, closedAt, edited }, id, session, clos
     states: cols.rows.map((row) => stateOf(cols, row)),
     // Read only when a rule asks: it is computed from the files of the item.
     get gaps() {
-      return closed ? (gaps ??= taskGaps(dir, id, cols.validator >= 0 ? cells[cols.validator] ?? '' : '', cells.join(' '), ledger, null)) : undefined;
+      return closed || closedAt?.has(id) ? (gaps ??= taskGaps(dir, id, cols.validator >= 0 ? cells[cols.validator] ?? '' : '', cells.join(' '), ledger, null)) : undefined;
     },
   };
 }
@@ -670,9 +696,10 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
     if (!item.cols) return;
     const scopes = {
       closed: item.closed,
+      shell: [...item.closedAt?.keys() ?? []],
       started: launched.filter((id) => held[at].has(id) && held.filter((ids) => ids.has(id)).length === 1),
     };
-    for (const id of new Set([...scopes.closed, ...scopes.started])) {
+    for (const id of new Set([...scopes.closed, ...scopes.shell, ...scopes.started])) {
       const task = taskOf(item, id, session, scopes.closed.includes(id), kept);
       const where = `${shellWord(id)} in ${shellWord(item.name)}`;
       for (const rule of rules) {
@@ -715,7 +742,7 @@ export function askRules({ rules = RULES, items, session, sessionId = '', refusi
           continue;
         }
         try {
-          logDecision({ guard: ENTRY, rule: rule.name, verdict: found.refusal ? 'deny' : 'would-deny', reason: found.reason, session: sessionId, item: item.name, task: id, serves: rule.serves });
+          logDecision({ guard: ENTRY, rule: rule.name, verdict: found.refusal ? 'deny' : 'would-deny', reason: found.reason, session: sessionId, item: item.name, task: id, serves: rule.serves, ...(rule.scope === 'shell' && { line: task.closedAt.line, minutes: task.closedAt.minutes }) });
         } catch (err) {
           notWritten(err);
           try {

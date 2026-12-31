@@ -10,8 +10,9 @@ import { readiness } from '../lib/guard-report.mjs';
 import { sensitiveKind } from '../lib/path-policy.mjs';
 import { RULES as PLAN_RULES } from '../../tools/approve-work/plan-rules.mjs';
 import { shellWord, tierOf } from '../../tools/compliance/compliance.mjs';
+import { rowsWritten } from '../../tools/compliance/close-steps.mjs';
 import { readLedger } from '../../tools/metrics/ledger.mjs';
-import { askRules, RULES } from './close-rules.mjs';
+import { askRules, placeOfSave, RULES } from './close-rules.mjs';
 
 // The shipped table may be empty, so the hook under test is a copy of hooks/ and tools/ whose table holds the rules below.
 // They read their proofs from marker files in the item folder.
@@ -1854,7 +1855,7 @@ test('audits: recheck is quiet for a task with no correction row', (t) => {
 const CLOSE_RULES = ['reports', 'memory-save'];
 const SAVED = toolUse('mcp__engram__mem_save', { title: 'x' });
 const writeDone = (id = 'T1') => `node board.mjs STATUS.md ${id} done`;
-const byShell = (w, command = writeDone(), { tool = 'Bash', ...extra } = {}) => toolUse(tool, { command }, { cwd: w.dir, ...extra });
+const byShell = (w, command = writeDone(), { tool = 'Bash', ...extra } = {}) => toolUse(tool, { command }, { cwd: w.dir, timestamp: new Date().toISOString(), ...extra });
 const reportsLine = (kinds = ['validator', 'codex'], id = 'T1') => `task-close-check: ${reasonOf('F41', id, `the audit reports ${kinds.map((kind) => `audits/${id}-${kind}.md`).join(' and ')}`)}: run the audits of its risk tier with the skill requesting-code-review and save each report under that name`;
 const saveLine = (id = 'T1') => `task-close-check: ${reasonOf('F59', id, 'a memory save after the call that closed it')}: call mem_save, or the save of tools/memory-fallback when the memory server is missing`;
 const unreport = (w, kinds = ['validator', 'codex'], id = 'T1') => kinds.forEach((kind) => fs.rmSync(path.join(w.dir, 'audits', `${id}-${kind}.md`)));
@@ -1873,7 +1874,12 @@ const refusesClose = (w, lines, options) => {
 };
 // A delivery has its close row. The hook writes it for a row dated today, and these rows are dated long ago.
 const deliveredNow = (task) => ({ kind: 'close', task, time: new Date().toISOString() });
-const shelled = (t, { ledger = [deliveredNow('T1'), deliveredNow('T2')], ...options } = {}) => upkeep(t, { ...options, ledger });
+const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+// The session starts before the close row: each call has its time, and a close row older than all of them is not its own.
+const shelled = (t, { ledger = [deliveredNow('T1'), deliveredNow('T2')], ...options } = {}) => {
+  const w = upkeep(t, { ...options, ledger });
+  return { ...w, stop: (stopOptions) => w.stop({ started: minutesAgo(60), ...stopOptions }) };
+};
 
 test('shell: a done row with no close row is asked for neither, while the other rules still take it for closed', (t) => {
   // The same calls, with the close row, are asked for both.
@@ -1927,7 +1933,7 @@ test('shell: reports asks a proven low task for no second report, also when the 
   const { w, git } = delivered(t, 'docs', (base) => [taskRow({ base, risk: 'normal' }), deliveredNow('T1')]);
   unreport(w, ['codex']);
   report(w, 'T1-validator.md', gate('PASS', git.docs));
-  asksNeither(w, { calls: [byShell(w), SAVED, inGit(git.folder)], env: git.env });
+  asksNeither(w, { started: minutesAgo(60), calls: [byShell(w), SAVED, inGit(git.folder)], env: git.env });
   assert.equal(fs.existsSync(tierPath(w)), true);
 });
 
@@ -2048,8 +2054,10 @@ test('shell: a task the last block asks for, turned by an edit of this session, 
   const r = w.stop({ calls: [edit, byShell(w), byShell(w, writeDone('T2')), SAVED] });
   ran(r, 2);
   const lines = stderrLines(r);
-  assert.deepEqual(lines.filter((l) => l.includes('T1')), [`${path.join(w.dir, 'STATUS.md')}: task T1 is done but audits/T1-codex.md is missing`]);
-  assert.deepEqual(lines.filter((l) => l.includes('T2')), [reportsLine(['codex'], 'T2')]);
+  // Not the bare id: a line holds the path of the scratch folder, whose random name may hold those letters.
+  const of = (id) => lines.filter((l) => l.includes(`task ${id} `) || l.includes(` of ${id} `));
+  assert.deepEqual(of('T1'), [`${path.join(w.dir, 'STATUS.md')}: task T1 is done but audits/T1-codex.md is missing`]);
+  assert.deepEqual(of('T2'), [reportsLine(['codex'], 'T2')]);
   assert.deepEqual(said2(w), ['reports']);
 });
 
@@ -2067,5 +2075,145 @@ test('shell: with stop_hook_active nobody is refused, and a worker pane, the com
     enforce(w, CLOSE_RULES);
     silent(w.stop({ calls: [byShell(w)], env }));
     assert.deepEqual(w.decisions(), [], JSON.stringify(env));
+  }
+});
+
+const closeAgo = (minutes, task = 'T1') => ({ kind: 'close', task, time: minutesAgo(minutes) });
+
+test('shell: a save is told in each form one is written in, and what only speaks of one is none', () => {
+  const found = (command, tool = 'Bash') => placeOfSave({ pos: 4, command, tool }) > 4;
+  for (const command of [
+    'engram save "a" "b"',
+    '"C:/bin/engram.exe" save a b',
+    'C:/bin/engram.exe save a b',
+    'C:/bin/Engram.exe save a b',
+    '/usr/bin/engram save a b',
+    'ENGRAM_PROJECT=x engram save a b',
+    '(engram save a b)',
+    'if true; then engram save a b; fi',
+    'rtk engram save a b',
+    'bash -lc "engram save a b"',
+    'node /k/tools/memory-fallback/memory-fallback.mjs save --title x',
+    'F="/k/memory-fallback.mjs"; node "$F" save --title x',
+    'cd /k && engram save "x" "y"',
+  ]) assert.equal(found(command), true, command);
+  for (const command of ['node C:/k/memory-fallback.mjs save --title x', '& "C:/bin/engram.exe" save a b']) assert.equal(found(command, 'PowerShell'), true, command);
+  for (const command of [
+    'engram search export',
+    'echo "engram save" >> notes.md',
+    'echo "run memory-fallback.mjs save later"',
+    "cat > n.md <<'EOF'\nengram save a b\nEOF",
+    'grep -rn "engram save" docs',
+  ]) assert.equal(found(command), false, command);
+  // A save by the memory tool is the whole call.
+  assert.equal(placeOfSave({ pos: 4 }), 4);
+  assert.equal(placeOfSave({ pos: 4, failed: true }), -1);
+});
+
+test('shell: a save in the call that wrote the row counts when it stands after the write and may have run', () => {
+  const write = 'node board.mjs STATUS.md T1 done';
+  const after = (command, failed) => placeOfSave({ pos: 4, command, tool: 'Bash', failed }) >= 4 + rowsWritten({ command, tool: 'Bash' }).get('T1');
+  for (const command of [
+    `${write} && engram save a b`,
+    `${write}; engram save a b || node /k/memory-fallback.mjs save --title x`,
+    `${write}; grep -q y f || engram save a b`,
+  ]) assert.equal(after(command), true, command);
+  for (const command of [
+    `engram save a b && ${write}`,
+    `${write} || engram save a b`,
+    `${write}; echo 'example: x; engram save a b'`,
+    `${write}\ncat > n.md <<'EOF'\nengram save a b\nEOF`,
+    `${write} && engram save a b && ${write}`,
+  ]) assert.equal(after(command), false, command);
+  // Of a call that failed only the last command is known to have failed.
+  assert.equal(after(`${write} && engram save a b; grep -q zz f`, true), true);
+  assert.equal(after(`${write} && engram save a b`, true), false);
+});
+
+test('shell: the place of the close is that of its last write, and a save in that same call is enough', (t) => {
+  const twice = shelled(t);
+  refusesClose(twice, [saveLine()], { calls: [byShell(twice), SAVED, byShell(twice)] });
+  const same = shelled(t);
+  asksNeither(same, { calls: [byShell(same, `${writeDone()} && engram save "a" "b"`)] });
+  // The program is named in any letter case where the file system takes any.
+  const cased = shelled(t);
+  asksNeither(cased, { calls: [byShell(cased), byShell(cased, 'C:/bin/Engram.exe save "a" "b"')] });
+});
+
+test('shell: a call that names two items, or none from outside them, is asked nothing', (t) => {
+  const w = shelled(t);
+  unreport(w);
+  w.item('002 - Beta', [row('T1')], [closeAgo(0)]);
+  asksNeither(w, { calls: [
+    byShell(w, "cat '001 - Alpha/STATUS.md'; sed -i '/T1/s/pending/done/' '002 - Beta/STATUS.md'", { cwd: w.root }),
+    byShell(w, "sed -i '/T1/s/pending/done/' STATUS.md", { cwd: w.root }),
+  ] });
+});
+
+test('shell: the same id written in another item is asked there and nothing here', (t) => {
+  const w = shelled(t);
+  unreport(w);
+  w.item('002 - Beta', [row('T1')], [closeAgo(0)]);
+  enforce(w, CLOSE_RULES);
+  const r = w.stop({ calls: [byShell(w, 'node board.mjs "002 - Beta/STATUS.md" T1 done')] });
+  assert.doesNotMatch(r.stderr, /in 001 - Alpha/);
+  assert.match(r.stderr, /F59 of T1 in 002 - Beta/);
+});
+
+test('shell: a write more than ten minutes before the close row is asked nothing', (t) => {
+  const w = shelled(t, { ledger: [closeAgo(1)] });
+  unreport(w);
+  asksNeither(w, { started: minutesAgo(60), calls: [byShell(w, writeDone(), { timestamp: minutesAgo(13) })] });
+});
+
+test('shell: a write with no time is in no window', (t) => {
+  const w = shelled(t, { ledger: [closeAgo(30)] });
+  unreport(w);
+  asksNeither(w, { started: minutesAgo(60), calls: [byShell(w, writeDone(), { timestamp: undefined })] });
+});
+
+test('shell: an edit that failed does not turn memory-save off', (t) => {
+  const w = shelled(t);
+  const failed = answered('Edit', { file_path: path.join(w.dir, 'STATUS.md'), old_string: row('T1', 'pending'), new_string: row('T1') }, { id: 'edit', failed: true });
+  refusesClose(w, [saveLine()], { calls: [...failed, SAVED, byShell(w)] });
+});
+
+test('shell: the decision line names the transcript line of the write and its minutes after the close row, never the command', (t) => {
+  const w = shelled(t, { ledger: [closeAgo(8)] });
+  unreport(w);
+  silent(w.stop({ started: minutesAgo(60), calls: [byShell(w, 'node board.mjs STATUS.md T1 done secret-note', { timestamp: minutesAgo(2) })] }));
+  const lines = w.decisions().filter((d) => CLOSE_RULES.includes(d.rule));
+  // The call is the fifth line of the transcript: the first message and three skill calls stand before it.
+  assert.deepEqual(lines.map((d) => [d.rule, d.line, d.minutes]), [['reports', 5, 6], ['memory-save', 5, 6]]);
+  assert.ok(w.decisions().every((d) => CLOSE_RULES.includes(d.rule) || (!('line' in d) && !('minutes' in d))));
+  assert.doesNotMatch(JSON.stringify(w.decisions()), /secret-note|board\.mjs/);
+});
+
+// The close steps, the other rules and the closer mode take a close as before: however long after or before its close row,
+// and in every form the reader of the two rules above may or may not see.
+test('shell: the older users of a close still take each of these forms for one', (t) => {
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const forms = [
+    "sed -i '/^| T1 /s,pending,done,' STATUS.md",
+    "sed -i '/T1/s@pending@done@' STATUS.md",
+    "sed -i -E 's/^(\\| T1 .*\\|) pending (\\|)/\\1 done \\2/' STATUS.md",
+    './board.mjs STATUS.md T1 done',
+    "sed -i '/^| T1 /s/pending/done/' STATUS.md",
+    "git commit -m a && node - <<'EOF'\nrequire('fs').writeFileSync('STATUS.md','| T1 | done |')\nEOF",
+  ];
+  for (const command of forms) {
+    for (const minutes of [1, 15]) {
+      for (const mode of ['log', 'closer']) {
+        const w = upkeep(t, { rows: [row('T1', 'done', today)] });
+        const calls = [byShell(w, command, { timestamp: minutesAgo(minutes) }), toolUse('mcp__engram__mem_save', { title: 'x' }, { timestamp: minutesAgo(minutes - 0.5) })];
+        const r = w.stop({ started: minutesAgo(60), calls, skills: [], env: { KAIZEN_METRICS_GATE: `${mode}:${START}` } });
+        const what = `${command} ${minutes} ${mode}`;
+        ran(r, mode === 'closer' ? 2 : 0);
+        assert.equal(stderrLines(r).some((l) => l.includes('metrics of T1')), mode === 'closer', what);
+        assert.match(r.stdout + r.stderr, /close steps: T1: /, what);
+        assert.ok(w.made().includes('would-deny memory-search T1'), what);
+      }
+    }
   }
 });
