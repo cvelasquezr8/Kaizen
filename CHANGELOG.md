@@ -3,6 +3,9 @@ Read when: Why the method changed
 
 Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md` (2026-12-05 to 2026-12-09), `changelog/2026-12-10.md` (2026-12-10 to 2026-12-11), `changelog/2026-12-14.md` (2026-12-14), `changelog/2026-12-15.md` (2026-12-15, first part), `changelog/2026-12-16.md` (2026-12-15, second part), `changelog/2026-12-16b.md` (2026-12-16, first part), `changelog/2026-12-16c.md` (2026-12-16, second part), `changelog/2026-12-17.md` (2026-12-17, first part), `changelog/2026-12-17b.md` (2026-12-17, second part), `changelog/2026-12-18.md` (2026-12-18), `changelog/2026-12-21.md` (2026-12-21), `changelog/2026-12-22.md` (2026-12-22), `changelog/2026-12-23.md` (2026-12-23 to 2026-12-24), `changelog/2026-12-25.md` (2026-12-25), `changelog/2026-12-26.md` (2026-12-26), `changelog/2026-12-27.md` (2026-12-27), `changelog/2026-12-28.md` (2026-12-28), `changelog/2026-12-29.md` (2026-12-29).
 
+## 2026-12-31
+- **liveness without the schedule module:** What: with `checks/schedule.mjs` missing or broken the liveness check and the commands that import it run again, only an entry with `jobs` reads UNKNOWN and no line dated ahead counts as a run; the test of the backup tool expects its `jobs` key. Why: the import ended the whole program, so the weekly report and the surprise audit made no report, and two tests failed.
+
 ## 2026-12-30
 - **git of the guards:** What: the git that the hooks and the risk tier start runs no monitor, hook, filter or diff program that a repository configures, and writes nothing in its work tree; a commit too large to be read is refused with the way out. Why: a repository could run its own commands inside a guard.
 - **what counts as a run:** What: the liveness check counts an older heartbeat of a session prompted in the window and the jobs of the daily runner, takes no time ahead of the clock, and tells a late answer from a hook that did not answer. Why: parts that had run read as dormant or broken.

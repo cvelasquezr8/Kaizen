@@ -2022,3 +2022,32 @@ test('daily job: an ended job does not hide a recorded failure of a hook', async
   const deny = { time: iso(hours(2)), session: S, guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'over budget' };
   assert.equal(await hookLine({ guards: [deny] }), `BROKEN liveness-hook:g1: guard-budget deny: "over budget" on ${dateOf(hours(2))} (owner: none)`);
 });
+
+// The command run from a copy with its own map, its schedule module whole, removed or left with a syntax error.
+function copyWith(how, triggers) {
+  const dir = path.join(root, `c${n++}`);
+  for (const f of ['liveness.mjs', 'liveness-scan.mjs', 'schedule.mjs', 'schedule.json']) put(path.join(dir, f), fs.readFileSync(path.join(HERE, f), 'utf8'));
+  put(path.join(dir, 'liveness-triggers.json'), JSON.stringify(triggers));
+  if (how === 'missing') fs.rmSync(path.join(dir, 'schedule.mjs'));
+  if (how === 'syntax error') put(path.join(dir, 'schedule.mjs'), 'export const {;\n');
+  return path.join(dir, 'liveness.mjs');
+}
+
+test('daily job: with the schedule module missing or broken the command reports, and only an entry with jobs is UNKNOWN', () => {
+  const triggers = { ...BEAT_MAP, 'check:doctor': JOB_MAP()['check:doctor'] };
+  const logs = { runs: [daily(days(2), [['F67', 'ok']]), run1('g2', 'zz', hours(2), 'sa')] };
+  const w = world({ comps: ['check:doctor', ...BEAT_COMPS], triggers, logs, transcripts: { sa: beatAsked('sa') }, store: beats([['sa', JUST_OUTSIDE]]) });
+  const report = (how) => spawnSync(process.execPath, [copyWith(how, triggers), '--home', w.home, '--kaizen', w.kaizen], { encoding: 'utf8', env: { ...process.env, KAIZEN_ITEMS_ROOT: '' } });
+  const whole = report('whole');
+  assert.equal(whole.status, 0, whole.stdout + whole.stderr);
+  const [doctor, mod] = whole.stdout.split('\n');
+  assert.deepEqual([doctor, mod], [liveAt('check:doctor', days(2)), beatLive(JUST_OUTSIDE)]);
+  for (const [how, cause] of [['missing', 'Cannot find module .*schedule\\.mjs'], ['syntax error', 'Unexpected token']]) {
+    const r = report(how);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    const out = r.stdout.trim().split('\n');
+    assert.match(out[0], new RegExp(`^UNKNOWN liveness-check:doctor: ${cause}`), how);
+    assert.equal(out[1], mod, how);
+    assert.match(out[2], /^liveness: 1\/2 live, 0 dormant, 0 broken, 1 unknown \(\d+ ms\)$/, how);
+  }
+});

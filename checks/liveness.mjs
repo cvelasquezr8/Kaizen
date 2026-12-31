@@ -81,7 +81,13 @@ import { execFileSync } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { profileHomes, projectsOf, scan } from './liveness-scan.mjs';
-import { FUTURE, loadTable } from './schedule.mjs';
+
+// Loaded so that a failure is kept: the programs that import this one make their reports without the schedule module.
+let schedule = null;
+let scheduleError = null;
+try { schedule = await import('./schedule.mjs'); } catch (e) { scheduleError = e; }
+// With no module there is no known clock allowance, so it is 0: a line dated ahead is no run.
+const FUTURE = schedule?.FUTURE ?? 0;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DAY = 864e5;
@@ -364,7 +370,7 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
   // The daily jobs that run a component, as its map entry names them.
   const jobsOf = (spec) => {
     if (!Array.isArray(spec.jobs) || !spec.jobs.every((j) => typeof j === 'string')) throw mapError('jobs is not a list of job names');
-    const table = source('schedule', () => loadTable());
+    const table = source('schedule', () => { if (scheduleError) throw scheduleError; return schedule.loadTable(); });
     const unknown = spec.jobs.find((j) => !Object.hasOwn(table, j));
     if (unknown !== undefined) throw mapError(`job ${JSON.stringify(unknown)} is not in checks/schedule.json`); // no line break reaches the report
     return spec.jobs;
