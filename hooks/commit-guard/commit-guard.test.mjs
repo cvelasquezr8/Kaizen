@@ -384,8 +384,10 @@ test('a refusal for a missing folder still counts the findings of the other comm
         assert.equal(r.decision?.permissionDecision, 'deny', `${mode} call ${n}: ${cmd}`);
         assert.match(r.decision.permissionDecisionReason, CLEAN_INIT, `${mode} call ${n}: ${cmd}`);
       }
-      const last = await call(`# kaizen-allow workflow-phrase: owner approved this wording\n${earlier}`);
+      const last = await call(earlier);
       assert.equal(problem(last, 'deny', 'workflow-phrase'), '', `${mode} call 3: ${cmd}`);
+      assert.match(last.decision.permissionDecisionReason, /workflow-phrase 3 or more times/, `${mode} call 3: ${cmd}`);
+      assert.equal(silent(await call(`# kaizen-allow workflow-phrase: the owner said "this wording is fine"\n${earlier}`)), '', `${mode} call 4: ${cmd}`);
     }
   }
 });
@@ -1256,7 +1258,7 @@ test('[account] the recorded address passes, letter case aside; another one is d
   passes(await accSend(COMMIT, { cwd: mine, map: mapOf([ACC, 'ME@Example.COM']) }), 'other letter case');
   const r = await accSend(COMMIT, { cwd: other });
   answers(r, 'deny', DIFFERENT, 'another address');
-  assert.match(r.decision.permissionDecisionReason, /# kaizen-allow account: <reason>/);
+  assert.match(r.decision.permissionDecisionReason, /# kaizen-allow account: "<owner words>"/);
 });
 
 test('[account] the address is the one git would use: includeIf, -c, the environment prefixes and --author', async () => {
@@ -1795,4 +1797,75 @@ test('[wsl] every git started there gets the words of the safe start for Linux',
   const calls = wslCalls().filter((c) => c.argv[0] === 'git');
   assert.ok(calls.length);
   for (const { argv } of calls) assert.deepEqual(argv.slice(8, 8 + SAFE_LINUX.length), SAFE_LINUX, argv.join(' '));
+});
+
+// ---- a rule that keeps a secret, an attribution line or a workflow phrase out asks for the owner's words ----
+const OWNER_CASES = [
+  ['workflow-phrase', 'git commit -m "feat: add x as agreed"', {}],
+  ['secret-token', `git commit -m "feat: add x ${T.token}"`, {}],
+  ['diff-secret-token', 'git commit -m "feat: x"', { cwd: mkRepo({ staged: { 'a.txt': `x = "${T.token}"\n` } }) }],
+  ['ai-attribution', 'git commit -m "feat: x" -m "Written by Claude"', {}],
+];
+const allowLine = (rule, reason, command) => `# kaizen-allow ${rule}: ${reason}\n${command}`;
+const rowsOf = (r, rule) => r.log.filter((l) => l.rule === rule).map((l) => l.verdict);
+
+for (const [rule, command, opts] of OWNER_CASES) {
+  test(`owner words: ${rule} takes an allow line only with three or more characters in quotes`, async () => {
+    for (const tool of ['Bash', 'PowerShell']) {
+      for (const reason of ['the owner said yes', 'the owner said "ok"']) {
+        assert.equal(problem(await send(allowLine(rule, reason, command), { ...opts, tool }), 'deny', rule), '', `${tool}: ${reason}`);
+      }
+      for (const reason of ['the owner said "yes"', 'the owner said \u201cyes\u201d']) {
+        const r = await send(allowLine(rule, reason, command), { ...opts, tool });
+        assert.deepEqual([r.status, r.stdout, rowsOf(r, rule)], [0, '', ['allow']], `${tool}: ${reason}`);
+      }
+      const refused = (await send(command, { ...opts, tool })).decision.permissionDecisionReason;
+      assert.ok(refused.includes(`# kaizen-allow ${rule}: "<owner words>"`), `${tool}: ${refused}`);
+      assert.doesNotMatch(refused, /<reason>/, tool);
+    }
+    const sub = await shipped(command, { ...opts, agent: 'worker' });
+    assert.equal(problem(sub, 'deny', rule), '');
+    assert.doesNotMatch(sub.decision.permissionDecisionReason, /kaizen-allow/);
+  });
+}
+
+test('owner words: plain, no quotes, then quotes in one session: refused, refused, taken', async () => {
+  for (const [rule, command, { cwd = REPO }] of OWNER_CASES) {
+    const home = fs.mkdtempSync(path.join(root, 'home-'));
+    const call = (line) => send('', { home, raw: { hook_event_name: 'PreToolUse', session_id: 'order', cwd, tool_name: 'Bash', tool_input: { command: line } } });
+    for (const line of [command, allowLine(rule, 'the owner said so', command)]) {
+      assert.equal((await call(line)).decision?.permissionDecision, 'deny', `${rule}: ${line}`);
+    }
+    const last = await call(allowLine(rule, 'the owner said "go on"', command));
+    assert.deepEqual([last.status, last.stdout, rowsOf(last, rule)], [0, '', ['deny', 'deny', 'allow']], rule);
+  }
+});
+
+test('owner words: every other rule answers an allow line with no quotes as it did', async () => {
+  const run = (command, opts) => (rule) => send(allowLine(rule, 'the owner said so', command), opts);
+  const commit = 'git commit -m "feat: x"';
+  // rule -> [what its allow line with no quotes gets, the call]
+  const OTHERS = {
+    'worker-role': ['deny', run(commit, { env: { KAIZEN_ROLE: 'worker' } })],
+    'commit-format': ['allow', run('git commit -m "bad"')],
+    'internal-id': ['allow', run(`git commit -m "feat: ${T.id} done"`)],
+    'private-term': ['allow', run('git commit -m "feat: add acmecorp rule"', { terms: 'acmecorp\n' })],
+    'diff-internal-id': ['allow', run(commit, { cwd: mkRepo({ staged: { 'a.txt': `// ${T.id}\n` } }) })],
+    'staged-sensitive': ['allow', run(commit, { cwd: mkRepo({ staged: { '.env': 'A=1\n' } }) })],
+    'protected-branch': ['allow', run(commit, { cwd: mkRepo({ branch: 'main' }) })],
+    'unapproved-work': ['deny', run(commit, { approved: null })],
+    'unreadable-message': ['allow', run('git commit -F -')],
+    'private-terms-missing': ['info', run(commit)],
+    'missing-folder': ['allow', run('cd <R>/new-dir && git commit -m "feat: x"')],
+    account: ['deny', (rule) => accSend(allowLine(rule, 'the owner said so', COMMIT), { cwd: place(`${ACC}/words/app`, OTHER_ADDRESS) })],
+    lane: ['allow', (rule) => laneSend([READ], { extra: { tool_input: { command: allowLine(rule, 'the owner said so', commit) } } })],
+  };
+  const named = /const NAMES = \[([\s\S]*?)\];/.exec(fs.readFileSync(guard, 'utf8'))[1].match(/[a-z][a-z-]+/g);
+  assert.deepEqual([...Object.keys(OTHERS), ...OWNER_CASES.map(([rule]) => rule)].sort(), [...named, 'worker-role', 'account', 'lane'].sort(), 'every rule of the guard is listed');
+  const cases = Object.entries(OTHERS);
+  const results = await pool(cases, ([rule, [, call]]) => call(rule));
+  cases.forEach(([rule, [answer]], i) => {
+    if (answer === 'deny') assert.equal(problem(results[i], 'deny', rule), '', rule);
+    else assert.deepEqual([results[i].status, results[i].stdout, rowsOf(results[i], rule)], [0, '', [answer]], rule);
+  });
 });

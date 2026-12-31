@@ -41,7 +41,9 @@ const SQL_ALIASED = new RegExp(String.raw`\bupdate\s+(?:${SQL_NAME}(?<!\.)\s+as\
 const QUOTED_OR_COMMENT = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\/\*[\s\S]*?\*\//g;
 const hollow = (text) => text.replace(QUOTED_OR_COMMENT, (m) => (m[0] === '/' ? ' ' : m[0] + m[0])); // text in a literal or comment is not SQL
 
-const OWNER_RULES = new Set(['push', 'force-push', 'process-kill']); // their hatch reason must quote the owner
+// Their hatch reason must quote the owner, and those words are a decision: they pass the retry cap and the session ceiling.
+const OWNER_CAP_RULES = new Set(['process-kill', 'git-clean', 'reset-hard', 'no-verify', 'protected-branch-delete']);
+const OWNER_RULES = new Set(['push', 'force-push', ...OWNER_CAP_RULES]); // push and force-push quote the owner too, but the two limits still stop them
 // The finding for a delete of a path whose state cannot be read: it is logged under delete-unrecoverable, as a critical rule of its own.
 const UNREADABLE = 'delete-unreadable';
 const isPid = (s) => /^[1-9]\d*$/.test(s);
@@ -524,8 +526,8 @@ const rules = [...NAMES, UNREADABLE].map((name) => ({
   // a worker never kills by name or tree, and a path that cannot be read is never deleted: in any mode, with no hatch and no allowlist
   critical: name === 'subagent-process-kill' || name === UNREADABLE,
   enforce: name === 'process-kill', // the main thread is denied even while the guard is in log mode
-  // the owner's quoted allow line still works after earlier strikes: a kill inside WSL has no other way out
-  ownerOverCap: name === 'process-kill',
+  // the owner's quoted allow line still works after earlier strikes: the owner decided, and a kill inside WSL has no other way out
+  ownerOverCap: OWNER_CAP_RULES.has(name),
   check: (ctx) => {
     if (!memo.has(ctx)) memo.set(ctx, analyze(ctx));
     return memo.get(ctx).get(name);

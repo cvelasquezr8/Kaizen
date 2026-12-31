@@ -50,6 +50,9 @@ const generatedByAi = (text) => text.split(/\r?\n/).some((line) => [...line.matc
 // The only findings that carry the repository as their subject, so an allowlist entry can name a repository for these and no other rule.
 const SUBJECT_RULES = new Set(['protected-branch', 'unapproved-work', 'internal-id', 'diff-internal-id']);
 const ownerQuote = (reason) => /["“][^"”]{3,}["”]/.test(reason);
+// Their hatch reason must quote the owner. Those words are a decision, so the retry cap and the session ceiling do not stop them.
+const OWNER_CAP_RULES = new Set(['ai-attribution', 'workflow-phrase', 'secret-token', 'diff-secret-token']);
+const OWNER_RULES = new Set(['unapproved-work', ...OWNER_CAP_RULES]);
 
 const NAMES = [
   'commit-format', 'ai-attribution', 'internal-id', 'workflow-phrase', 'private-term', 'secret-token', 'diff-internal-id', 'diff-secret-token',
@@ -238,7 +241,12 @@ function accountFinding(ctx) {
   }
 }
 
-const hatchNote = (isMain, rule) => (isMain ? ` With the owner's agreement the main thread may start the command with the line "# kaizen-allow ${rule}: <reason>".` : '');
+// account is not in OWNER_RULES: its own hatchValid asks for the words and keeps them out of the log.
+const hatchNote = (isMain, rule) => {
+  if (!isMain) return '';
+  const line = OWNER_RULES.has(rule) || rule === 'account' ? `# kaizen-allow ${rule}: "<owner words>", the owner's own words in quotes` : `"# kaizen-allow ${rule}: <reason>"`;
+  return ` With the owner's agreement the main thread may start the command with the line ${line}.`;
+};
 
 // The rule of the main thread that a commit follows a lane line: the one surface-guard has for an edit, for a session
 // whose work reaches a commit, unless its first message says that it is a worker. The message that names the lane can reach
@@ -463,7 +471,8 @@ const analysis = (ctx) => {
 };
 const rules = [workerRule, ...NAMES.map((name) => ({
   name,
-  hatchValid: name === 'unapproved-work' ? ownerQuote : undefined,
+  hatchValid: OWNER_RULES.has(name) ? ownerQuote : undefined,
+  ownerOverCap: OWNER_CAP_RULES.has(name),
   check: (ctx) => unlessDenied(ctx, () => analysis(ctx).get(name)),
 })), {
   // Its git calls start after every rule that reads the commit has been judged.
