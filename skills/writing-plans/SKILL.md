@@ -86,6 +86,6 @@ The approval runs `approve-work add` (`metrics estimate --record ... --quote`), 
 
 A plan with no item folder is asked for the gate and the mode only.
 
-Before approval, when the item folder has `impact.json`, run `node "$KAIZEN_ROOT/tools/brain-impact/brain-impact.mjs" check <plan> --impact <item folder>/impact.json` once, show its `brain:` line with the task table, and take each hint or say why not. It never blocks.
+Before approval, when `KAIZEN_BRAIN` is set and the item folder has `impact.json`, run `node "$KAIZEN_ROOT/tools/brain-impact/brain-impact.mjs" check <plan> --impact <item folder>/impact.json --repo [<project>=]<folder>` once, show its `brain:` line with the task table, and take each hint or say why not. It never blocks.
 
 Optional before approval, when the feature has UI and the desktop `design` plugin is installed: run `design:design-system`, then `design:design-handoff`; skip silently otherwise. If they change scope, update the affected Specs and tasks and rerun the plan judge; after approval, also reopen the affected tasks (`method/planning.md`, Changing a plan).

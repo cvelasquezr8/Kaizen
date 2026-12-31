@@ -44,7 +44,7 @@ Created with every new task table, in the same change (`templates/audit.md`). Ro
 - Of these, medium or high: the judge report, or its written skip (`method/plan-judge.md`).
 - Of these, each high task with a command: a hidden test in the judge store (key `Export-T1` for T1 of `Export-PLAN.md`), or `hidden test: planned` or `no hidden test: <reason>` in its Detail.
 
-With `impact.json` in the item folder, also run `node tools/brain-impact/brain-impact.mjs check <plan> --impact <file>` once, show its `brain:` line with the task table, and take each hint or say why not. It never blocks.
+With `KAIZEN_BRAIN` set and `impact.json` in the item folder, also run `node tools/brain-impact/brain-impact.mjs check <plan> --impact <file> --repo [<project>=]<folder>` once, show its `brain:` line with the task table, and take each hint or say why not. It never blocks.
 
 ## Changing a plan
 - Append the change to the Log verbatim, with its date.
