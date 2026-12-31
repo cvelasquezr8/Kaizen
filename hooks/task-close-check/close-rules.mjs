@@ -12,9 +12,11 @@
 // is done here for a rule is to turn line ends and other control characters into a blank.
 // The task a rule gets: { id, dir, name, cells, cols, ledger, states, session, kept, gaps }: the cells of its board row and the
 // columns of the board, the ledger rows of the item, the states of all rows, and for a task this session closed its compliance
-// gaps. kept: { get(key), set(key, value) } keeps what a rule found for the next Stops of the session. session (see
+// gaps (reread() drops them after a file they are computed from is written), closedAt, the place in the transcript of the
+// last call of this session that closed it (none for a task with no close row), and edited, whether the hook already asks
+// for it after an edit of the board by the file tools. kept: { get(key), set(key, value) } keeps what a rule found for the next Stops of the session. session (see
 // sessionFacts) holds only what this session did, with no call copied from another one: { skillsUsed, shellRuns, startedAt,
-// workerStarts: [{ id, at }], memoryReads: [{ tool, at }], gitFolders }. A folder where git ran inside WSL
+// workerStarts: [{ id, at }], memoryReads: [{ tool, at }], savedAt, the place of the last memory save, gitFolders }. A folder where git ran inside WSL
 // (`wsl ... --exec git`) is not in gitFolders.
 // A missing proof is one line in the decision log (guard close-check), once per session, item, task and rule; in enforce mode
 // it is also a refusal, which comes back at every Stop while the proof is missing.
@@ -306,6 +308,9 @@ function hasPanel(task) {
   return (names.includes('panel') && gated('panel')) || names.filter((name) => name.startsWith('panel-') && isLensReport(name)).filter(gated).length >= 3;
 }
 
+// A task this session closed that has a close row and is not already asked for after an edit of the board.
+const claimedByShell = (task) => !task.edited && task.closedAt !== undefined;
+
 export const RULES = [
   {
     name: 'lesson-file',
@@ -381,6 +386,8 @@ export const RULES = [
     due: (task) => Boolean(commitOf(task)) && !readOr(false, () => there(tierFileOf(task))),
     missing: (task) => {
       const why = writeTier(task);
+      // The tier says which reports the task needs, so what was computed without the file is computed again.
+      if (!why) task.reread();
       return why && `the tier file audits/${shellWord(task.id)}-tier.txt, not written: ${why}`;
     },
     command: tierCommand,
@@ -420,6 +427,25 @@ export const RULES = [
       return !rechecked && `a recheck report ${what}: audits/${shellWord(task.id)}-recheck.md`;
     },
     command: (task) => `have the correction checked by the review-validator agent, as the skill requesting-code-review says, and save its report as audits/${shellWord(task.id)}-recheck.md`,
+  },
+  // The two rules of a close made through the shell. After tier-file, which says how many reports a task needs.
+  {
+    name: 'reports',
+    serves: 'F41',
+    due: claimedByShell,
+    // The names a report may have are the business of the compliance check alone.
+    missing: (task) => {
+      const kinds = task.gaps.filter((gap) => gap.check === 'reports').map((gap) => /-(\w+)\.md$/.exec(gap.detail)[1]);
+      return kinds.length > 0 && `the audit reports ${kinds.map((kind) => `audits/${shellWord(task.id)}-${kind}.md`).join(' and ')}`;
+    },
+    command: () => 'run the audits of its risk tier with the skill requesting-code-review and save each report under that name',
+  },
+  {
+    name: 'memory-save',
+    serves: 'F59',
+    due: claimedByShell,
+    missing: ({ session, closedAt }) => !(session.savedAt >= closedAt) && 'a memory save after the call that closed it',
+    command: () => 'call mem_save, or the save of tools/memory-fallback when the memory server is missing',
   },
 ];
 
@@ -542,13 +568,14 @@ export function writingText(command, tool) {
 // What the rules are told of the session, from what the hook kept of its own calls: shellRuns [{ command, cwd, tool }], the
 // launches with their description and title, and the memory calls that answered, a shell one with its command. A shell line
 // is parsed only when a rule reads what it takes.
-export function sessionFacts({ skillsUsed, shellRuns, startedAt, launches, memoryAnswers, cwd }) {
+export function sessionFacts({ skillsUsed, shellRuns, startedAt, launches, memoryAnswers, savedAt, cwd }) {
   let reads;
   let folders;
   return {
     skillsUsed,
     shellRuns,
     startedAt,
+    savedAt,
     workerStarts: launches.flatMap(({ texts, at }) => {
       const tag = texts.filter((text) => typeof text === 'string').map(parseTag).find(({ task }) => task !== 'untagged');
       return tag ? [{ id: tag.task, at }] : [];
@@ -578,12 +605,14 @@ function idsOn(item) {
 }
 
 // The facts of one task. The row is its done one when it has one.
-function taskOf({ dir, name, cols, ledger }, id, session, closed, kept) {
+function taskOf({ dir, name, cols, ledger, closedAt, edited }, id, session, closed, kept) {
   const rows = cols.rows.filter((row) => idOf(cols, row) === id);
   const cells = rows.find((row) => stateOf(cols, row) === 'done') ?? rows[0];
   let gaps;
   return {
     id, dir, name, cells, cols, ledger, session, kept,
+    closedAt: closedAt?.get(id), edited: Boolean(edited?.has(id)),
+    reread: () => { gaps = undefined; },
     states: cols.rows.map((row) => stateOf(cols, row)),
     // Read only when a rule asks: it is computed from the files of the item.
     get gaps() {

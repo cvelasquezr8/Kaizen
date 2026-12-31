@@ -1816,3 +1816,223 @@ test('audits: recheck is quiet for a task with no correction row', (t) => {
   mute(corrected(t, [shippedRow()], [correction('T2')]), 'recheck');
   mute(corrected(t, [row('T1')], []), 'recheck');
 });
+
+// The rules of a task closed through the shell, of the shipped table too.
+const CLOSE_RULES = ['reports', 'memory-save'];
+const SAVED = toolUse('mcp__engram__mem_save', { title: 'x' });
+const writeDone = (id = 'T1') => `node board.mjs STATUS.md ${id} done`;
+const byShell = (w, command = writeDone(), { tool = 'Bash', ...extra } = {}) => toolUse(tool, { command }, { cwd: w.dir, ...extra });
+const reportsLine = (kinds = ['validator', 'codex'], id = 'T1') => `task-close-check: ${reasonOf('F41', id, `the audit reports ${kinds.map((kind) => `audits/${id}-${kind}.md`).join(' and ')}`)}: run the audits of its risk tier with the skill requesting-code-review and save each report under that name`;
+const saveLine = (id = 'T1') => `task-close-check: ${reasonOf('F59', id, 'a memory save after the call that closed it')}: call mem_save, or the save of tools/memory-fallback when the memory server is missing`;
+const unreport = (w, kinds = ['validator', 'codex'], id = 'T1') => kinds.forEach((kind) => fs.rmSync(path.join(w.dir, 'audits', `${id}-${kind}.md`)));
+const said2 = (w) => saidBy(w, CLOSE_RULES).map((l) => l.split(' ')[0]);
+// In enforce mode, so that a case that should ask nothing cannot pass by only recording.
+function asksNeither(w, options) {
+  enforce(w, CLOSE_RULES);
+  silent(w.stop(options));
+  assert.deepEqual(saidBy(w, CLOSE_RULES), []);
+}
+const refusesClose = (w, lines, options) => {
+  enforce(w, CLOSE_RULES);
+  const r = w.stop(options);
+  ran(r, 2);
+  assert.deepEqual(stderrLines(r), lines);
+};
+// A delivery has its close row. The hook writes it for a row dated today, and these rows are dated long ago.
+const deliveredNow = (task) => ({ kind: 'close', task, time: new Date().toISOString() });
+const shelled = (t, { ledger = [deliveredNow('T1'), deliveredNow('T2')], ...options } = {}) => upkeep(t, { ...options, ledger });
+
+test('shell: a done row with no close row is asked for neither, while the other rules still take it for closed', (t) => {
+  // The same calls, with the close row, are asked for both.
+  const closed = shelled(t);
+  unreport(closed, ['validator']);
+  refusesClose(closed, [reportsLine(['validator']), saveLine()], { calls: [byShell(closed)] });
+  const none = upkeep(t);
+  unreport(none);
+  asksNeither(none, { calls: [byShell(none)] });
+  assert.ok(none.made().includes('would-deny memory-search T1'));
+});
+
+test('shell: memory-save takes a session summary and the save of the Engram command, and nothing that only speaks of a save', (t) => {
+  const summary = shelled(t);
+  asksNeither(summary, { calls: [byShell(summary), toolUse('mcp__engram__mem_session_summary', { content: 'x' })] });
+  const command = shelled(t);
+  asksNeither(command, { calls: [byShell(command), byShell(command, 'cd /k && engram save "export" "the export"')] });
+  // Nothing saved after the close: a save made before it, a search, a line that only names the command and saves that failed.
+  const none = shelled(t);
+  refusesClose(none, [saveLine()], { calls: [
+    byShell(none, 'engram save "before" "x"'),
+    toolUse('mcp__engram__mem_session_summary', { content: 'x' }),
+    byShell(none),
+    byShell(none, 'engram search export'),
+    byShell(none, 'echo "engram save" >> notes.md'),
+    ...answered('mcp__engram__mem_session_summary', { content: 'x' }, { id: 'summary', failed: true }),
+    ...answered('Bash', { command: 'engram save "a" "b"' }, { id: 'run', failed: true }),
+  ] });
+});
+
+test('shell: reports names a task closed through the shell with no validator report, refused in enforce and recorded in log', (t) => {
+  const w = shelled(t);
+  unreport(w, ['validator']);
+  refusesClose(w, [reportsLine(['validator'])], { calls: [byShell(w), SAVED] });
+  assert.deepEqual(w.made().filter((m) => m.includes('reports')), ['deny reports T1']);
+  // A home with no entry records and refuses nothing.
+  const quiet = shelled(t);
+  unreport(quiet);
+  silent(quiet.stop({ calls: [byShell(quiet), SAVED] }));
+  assert.deepEqual(saidBy(quiet, CLOSE_RULES), [`reports ${reasonOf('F41', 'T1', 'the audit reports audits/T1-validator.md and audits/T1-codex.md')}`]);
+  assert.ok(quiet.made().includes('would-deny reports T1'));
+});
+
+test('shell: reports asks a medium task for its second report', (t) => {
+  const w = shelled(t);
+  unreport(w, ['codex']);
+  refusesClose(w, [reportsLine(['codex'])], { calls: [byShell(w), SAVED] });
+});
+
+test('shell: reports asks a proven low task for no second report, also when the tier file is written at that Stop', (t) => {
+  const { w, git } = delivered(t, 'docs', (base) => [taskRow({ base, risk: 'normal' }), deliveredNow('T1')]);
+  unreport(w, ['codex']);
+  report(w, 'T1-validator.md', gate('PASS', git.docs));
+  asksNeither(w, { calls: [byShell(w), SAVED, inGit(git.folder)], env: git.env });
+  assert.equal(fs.existsSync(tierPath(w)), true);
+});
+
+test('shell: memory-save asks for a save after the last call that closed the task, by its place in the transcript', (t) => {
+  const none = shelled(t);
+  refusesClose(none, [saveLine()], { calls: [SAVED, byShell(none)] });
+  const after = shelled(t);
+  asksNeither(after, { calls: [byShell(after), SAVED] });
+  // A later write of the board for something else asks for nothing.
+  const other = shelled(t, { rows: [row('T1'), row('T2', 'pending')] });
+  asksNeither(other, { calls: [byShell(other), SAVED, byShell(other, 'node board.mjs STATUS.md T2 "in progress"')] });
+  const fallback = shelled(t);
+  asksNeither(fallback, { calls: [byShell(fallback), byShell(fallback, 'node /k/tools/memory-fallback/memory-fallback.mjs save --title x')] });
+  // A save that failed saved nothing, and a save copied from another session is not one of this session.
+  const failed = shelled(t);
+  refusesClose(failed, [saveLine()], { calls: [byShell(failed), ...answered('mcp__engram__mem_save', { title: 'x' }, { failed: true })] });
+  const copied = shelled(t);
+  refusesClose(copied, [saveLine()], { calls: [byShell(copied), toolUse('mcp__engram__mem_save', { title: 'x' }, COPIED)] });
+});
+
+test('shell: a task with its reports and a save after the close is asked nothing, in either mode', (t) => {
+  for (const mode of ['log', 'enforce']) {
+    const w = shelled(t);
+    w.guards({ mode: 'log', rules: Object.fromEntries(CLOSE_RULES.map((rule) => [rule, mode])) });
+    silent(w.stop({ calls: [byShell(w), SAVED] }));
+    assert.deepEqual(saidBy(w, CLOSE_RULES), [], mode);
+  }
+});
+
+test('shell: each form a board is written in is seen', (t) => {
+  const forms = [
+    ["sed -i '/^| T1 /s/in progress/done/' STATUS.md"],
+    ["node -e \"const fs=require('fs');fs.writeFileSync('STATUS.md',fs.readFileSync('STATUS.md','utf8').replace('| T1 Export | pending |','| T1 Export | done |'))\""],
+    ['cat > "$T/close.mjs" <<\'EOF\'\nimport fs from \'fs\';\nfs.writeFileSync(process.argv[2], \'| T1 Export | done |\');\nEOF\nnode "$T/close.mjs" STATUS.md'],
+    ['node scratch/board.mjs STATUS.md T1 done'],
+    ["wsl -d Ubuntu --exec sed -i '/| T1 /s/pending/done/' STATUS.md"],
+    ["(Get-Content STATUS.md) -replace 'T1 Export . pending', 'T1 Export | done' | Set-Content STATUS.md", 'PowerShell'],
+  ];
+  for (const [command, tool] of forms) {
+    const w = shelled(t);
+    unreport(w, ['validator']);
+    enforce(w, CLOSE_RULES);
+    const r = w.stop({ calls: [byShell(w, command, { tool }), SAVED] });
+    assert.deepEqual(stderrLines(r), [reportsLine(['validator'])], command);
+  }
+});
+
+test('shell: a board only read, another task, another item and an old done row are asked nothing', (t) => {
+  const read = shelled(t);
+  unreport(read);
+  asksNeither(read, { calls: [byShell(read, 'grep -n "T1.*done" STATUS.md'), byShell(read, "node -e \"console.log(require('fs').readFileSync('STATUS.md','utf8').includes('| T1 Export | done |'))\"")] });
+  const task = shelled(t, { rows: [row('T1'), row('T2')] });
+  unreport(task);
+  asksNeither(task, { calls: [byShell(task, writeDone('T2')), SAVED] });
+  const item = shelled(t);
+  unreport(item);
+  item.item('002 - Beta', [row('T1')]);
+  asksNeither(item, { calls: [byShell(item, 'node board.mjs "002 - Beta/STATUS.md" T9 done'), SAVED] });
+  const old = shelled(t);
+  unreport(old);
+  asksNeither(old, { calls: [SAVED] });
+});
+
+test('shell: a task another session closed is not claimed by one that names it, before or after its close row', (t) => {
+  const mentions = (w) => [
+    byShell(w, 'echo "- T1 done, see STATUS.md" >> TODO.md'),
+    byShell(w, 'git add STATUS.md && git commit -m "board: T1 done"'),
+    byShell(w, "node -e \"require('fs').appendFileSync('TODO.md','T1 done in STATUS.md')\""),
+    byShell(w, 'node show.mjs STATUS.md | grep "T1.*done"'),
+  ];
+  const started = new Date(Date.now() - 3600000).toISOString();
+  const closedAt = (minutes) => ({ kind: 'close', task: 'T1', time: new Date(Date.now() - minutes * 60000).toISOString() });
+  // Closed before the session began, and while it ran.
+  for (const minutes of [120, 30]) {
+    const w = shelled(t, { ledger: [closedAt(minutes)] });
+    unreport(w);
+    asksNeither(w, { started, calls: mentions(w) });
+  }
+  // A write of the row long after the close row speaks of a task that was closed already.
+  const late = shelled(t, { ledger: [closedAt(30)] });
+  unreport(late);
+  asksNeither(late, { started, calls: [byShell(late, writeDone(), { timestamp: new Date().toISOString() })] });
+  const soon = shelled(t, { ledger: [closedAt(5)] });
+  unreport(soon, ['validator']);
+  refusesClose(soon, [reportsLine(['validator']), saveLine()], { started, calls: [byShell(soon, writeDone(), { timestamp: new Date().toISOString() })] });
+  // A write this session holds as a copy of another one: two possible owners.
+  const two = shelled(t);
+  unreport(two);
+  asksNeither(two, { calls: [byShell(two, writeDone(), COPIED), byShell(two)] });
+});
+
+test('shell: a task reopened and closed again is asked of the session that closed it again, from its second Stop on', (t) => {
+  const past = new Date(Date.now() - 60000).toISOString();
+  const w = shelled(t, { ledger: [{ kind: 'close', time: '2010-01-01T00:00:00.000Z', task: 'T1' }] });
+  unreport(w, ['validator']);
+  enforce(w, CLOSE_RULES);
+  silent(w.stop({ calls: [] }));
+  boardFile(w.dir, [row('T1', 'pending')]);
+  silent(w.stop({ calls: [] }));
+  boardFile(w.dir, [row('T1')]);
+  // A session with no edit of the board is one of the item by its row in the ledger.
+  w.joins('sess-2');
+  const again = { session: 'sess-2', started: past, calls: [byShell(w, writeDone(), { timestamp: new Date().toISOString() }), SAVED] };
+  // The task keeps the close row of its first delivery and gets no second one. What stands for the new one is the record a
+  // Stop leaves of the rows it saw open, read from the next Stop on: the first claims nothing.
+  silent(w.stop(again));
+  const r = w.stop(again);
+  ran(r, 2);
+  assert.deepEqual(stderrLines(r), [reportsLine(['validator'])]);
+});
+
+test('shell: a task the last block asks for, turned by an edit of this session, is not asked twice', (t) => {
+  const w = shelled(t, { rows: [row('T1'), row('T2')] });
+  unreport(w, ['codex']);
+  unreport(w, ['codex'], 'T2');
+  enforce(w, CLOSE_RULES);
+  const [edit] = w.closing(['T1']);
+  const r = w.stop({ calls: [edit, byShell(w), byShell(w, writeDone('T2')), SAVED] });
+  ran(r, 2);
+  const lines = stderrLines(r);
+  assert.deepEqual(lines.filter((l) => l.includes('T1')), [`${path.join(w.dir, 'STATUS.md')}: task T1 is done but audits/T1-codex.md is missing`]);
+  assert.deepEqual(lines.filter((l) => l.includes('T2')), [reportsLine(['codex'], 'T2')]);
+  assert.deepEqual(said2(w), ['reports']);
+});
+
+test('shell: with stop_hook_active nobody is refused, and a worker pane, the compliance step or the metrics rule off ask nothing', (t) => {
+  const again = shelled(t);
+  unreport(again, ['validator']);
+  enforce(again, CLOSE_RULES);
+  const r = again.stop({ calls: [byShell(again), SAVED], extra: { stop_hook_active: true } });
+  ran(r);
+  assert.deepEqual(stderrLines(r), [reportsLine(['validator'])]);
+  assert.deepEqual(saidBy(again, CLOSE_RULES), []);
+  for (const env of [{ KAIZEN_ROLE: 'worker' }, { KAIZEN_COMPLIANCE: 'off' }, { KAIZEN_METRICS_GATE: 'off' }]) {
+    const w = shelled(t);
+    unreport(w);
+    enforce(w, CLOSE_RULES);
+    silent(w.stop({ calls: [byShell(w)], env }));
+    assert.deepEqual(w.decisions(), [], JSON.stringify(env));
+  }
+});

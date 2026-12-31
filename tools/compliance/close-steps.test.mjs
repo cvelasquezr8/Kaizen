@@ -320,3 +320,125 @@ test('closing call: one plan in two spellings of a drive path is named once', { 
   assert.deepEqual(first, [APPROVAL('C:/Work/Plan.md')]);
   assert.deepEqual(approvals([estimate('c:/work/PLAN.md')], { said: first }), []);
 });
+
+// A shell call that writes the row of T1, in the forms boards are written in.
+test('a real write: a command that shows it writes the row of the task closes it', () => {
+  const closes = (command) => closedByShell([command], WORD);
+  for (const command of [
+    "sed -i '/^| T1 /s/in progress/done/' STATUS.md",
+    'B="$I/STATUS.md"; sed -i \'s/| T1 Export | pending/| T1 Export | done/\' "$B"',
+    "node -e \"const fs=require('fs');let c=fs.readFileSync('STATUS.md','utf8').split('|');if(c[0]==='T1'){c[1]='done'}fs.writeFileSync('STATUS.md',c.join('|'))\"",
+    // The new state stands against a group of a pattern, so the word does not stand alone.
+    "node -e \"const fs=require('fs');fs.writeFileSync('STATUS.md',fs.readFileSync('STATUS.md','utf8').replace(/^(\\\\| T1 Export \\\\| )pending( \\\\|)/m,'$1done$2'))\"",
+    'cat > "$T/close.mjs" <<\'EOF\'\nimport fs from \'fs\';\nconst rows = { T1: [\'done\'] };\nfs.writeFileSync(process.argv[2], rows.T1[0]);\nEOF\nnode "$T/close.mjs" STATUS.md',
+    'node "$S/board.mjs" "$I/STATUS.md" T1 done',
+    'for t in T9 T1; do node "$B" "$I/STATUS.md" $t done; done',
+    'cat > rows.json <<\'EOF\'\n[{"id":"T1","to":"done"}]\nEOF\nnode board.mjs STATUS.md rows.json',
+    "python3 - <<'EOF'\np='STATUS.md'\ns=open(p).read().replace('| T1 | pending |','| T1 | done |')\nopen(p,'w').write(s)\nEOF",
+    "wsl -d Ubuntu --exec sed -i '/| T1 /s/pending/done/' '/home/u/items/001 - Alpha/STATUS.md'",
+    'wsl -d Ubuntu --exec bash -lc "cd /home/u && node board.mjs STATUS.md T1 done"',
+    "node -e \"require('fs').writeFileSync('new.md','| T1 | done |')\" && mv new.md STATUS.md",
+    "$p = 'STATUS.md'; (Get-Content $p) -replace 'T1 Export . pending', 'T1 Export | done' | Set-Content $p",
+    'git add STATUS.md && sed -i \'s/| T1 | pending/| T1 | done/\' STATUS.md && git commit -m "board"',
+  ]) assert.equal(closes(command), true, command);
+});
+
+test('a real write: a mention, a read, another state and another file close nothing', () => {
+  const closes = (command) => closedByShell([command], WORD);
+  for (const command of [
+    'echo "- T1 done, see STATUS.md" >> TODO.md',
+    "cat >> TODO.md <<'EOF'\n- STATUS.md: T1 done\nEOF",
+    "cat > HANDOFF.md <<'EOF'\n| T1 | done |\nRun sed -i 's/pending/done/' STATUS.md\nEOF",
+    'git commit -m "board: T1 done in STATUS.md"',
+    'git add STATUS.md && git commit -qm "T1 done"',
+    "git commit -F - <<'EOF'\nT1 done in STATUS.md\nEOF",
+    "git add STATUS.md && git commit -m \"$(cat <<'EOF'\nT1 done\nEOF\n)\"",
+    "node -e \"require('fs').appendFileSync('TODO.md', '- T1 done, STATUS.md updated')\"",
+    "node -e \"console.log(require('fs').readFileSync('STATUS.md','utf8').split('\\n').filter(l => l.startsWith('| T1 ') && l.includes('done')))\"",
+    "node -e \"const fs=require('fs');const s=fs.readFileSync('STATUS.md','utf8');if(/T1 done/.test(s))fs.writeFileSync('notes.md',s)\"",
+    "node -e \"const fs=require('fs');const out='log/TODO.md';fs.appendFileSync(out,'| T1 | done | in STATUS.md')\"",
+    "node -e \"const fs=require('fs');let t=fs.readFileSync('STATUS.md','utf8').replace('| T1 | pending |','| T1 | in progress | T1 done once, opened again |');fs.writeFileSync('STATUS.md',t)\"",
+    "sed -i 's/T1 first note/T1 is done note/' STATUS.md",
+    "node -e \"const fs=require('fs');const d=fs.mkdtempSync('x');fs.writeFileSync(d+'/STATUS.md','| T1 | done |')\"",
+    "sed -i 's/| T1 | pending/| T1 | done/' PLAN.md; cat STATUS.md",
+    "node show.mjs STATUS.md | grep 'T1.*done'",
+    'node --test board.test.mjs STATUS.md T1 done',
+    'node run-validator.mjs STATUS.md T1 done',
+  ]) assert.equal(closes(command), false, command);
+});
+
+test('one owner: a write later than ten minutes after the first close row is not the close, and a second writer means no claim', () => {
+  const close = (time) => ({ kind: 'close', task: 'T1', time });
+  const at = (minutes) => Date.parse('2026-12-22T12:00:00Z') + minutes * 60_000;
+  const command = 'node board.mjs STATUS.md T1 done';
+  const rows = [close('2026-12-22T12:00:00Z'), close('2026-12-22T13:00:00Z')];
+  const of = (over) => closedBySession({ id: 'T1', word: WORD, ledger: rows, start: at(-60), turned: new Set(), commands: [], ...over });
+  assert.equal(of({ commands: [{ command, at: at(9) }] }), true);
+  assert.equal(of({ commands: [{ command, at: at(10) }] }), true);
+  assert.equal(of({ commands: [{ command, at: at(11) }] }), false);
+  // A row dated by the clock of its cell holds a time before the board was written.
+  assert.equal(of({ commands: [{ command, at: at(5) }], ledger: [close('2026-12-22T12:00:00Z')] }), true);
+  // With no close row the sign alone decides, however late.
+  assert.equal(of({ commands: [{ command, at: at(600) }], ledger: [] }), true);
+  // A write this session holds as a copy of another one.
+  assert.equal(of({ commands: [{ command, at: at(1), foreign: true }] }), false);
+  assert.equal(of({ commands: [{ command, at: at(1), foreign: true }, { command, at: at(2) }] }), false);
+  assert.equal(of({ commands: [{ command, at: at(11), foreign: true }, { command, at: at(2) }] }), true);
+  // The edits, told by who made them and up to when.
+  const edits = (mine, theirs) => (until, foreign) => new Set((foreign ? theirs : mine).filter((e) => !(e > until)).map(() => 'T1'));
+  assert.equal(of({ turned: edits([at(9)], []) }), true);
+  assert.equal(of({ turned: edits([at(11)], []) }), false);
+  assert.equal(of({ turned: edits([at(9)], [at(8)]) }), false);
+});
+
+test('one owner: a write more than ten minutes before the first close row is not the close', () => {
+  const at = (minutes) => Date.parse('2026-12-22T12:00:00Z') + minutes * 60_000;
+  const command = 'node board.mjs STATUS.md T1 done';
+  const rows = [{ kind: 'close', task: 'T1', time: '2026-12-22T12:00:00Z' }, { kind: 'close', task: 'T1', time: '2026-12-22T13:00:00Z' }];
+  const of = (over) => closedBySession({ id: 'T1', word: WORD, ledger: rows, start: at(-60), turned: new Set(), commands: [], ...over });
+  assert.equal(of({ commands: [{ command, at: at(-9) }] }), true);
+  assert.equal(of({ commands: [{ command, at: at(-10) }] }), true);
+  assert.equal(of({ commands: [{ command, at: at(-11) }] }), false);
+  // A write that early is not the write of a second owner either.
+  assert.equal(of({ commands: [{ command, at: at(-11), foreign: true }, { command, at: at(-2) }] }), true);
+  // The edits, told from and up to when.
+  const edited = (time) => (until, foreign, from) => new Set(!foreign && !(time > until) && !(time < from) ? ['T1'] : []);
+  assert.equal(of({ turned: edited(at(-9)) }), true);
+  assert.equal(of({ turned: edited(at(-11)) }), false);
+  // With no close row there is no moment to count from, and the sign alone decides.
+  assert.equal(of({ commands: [{ command, at: at(-600) }], ledger: [] }), true);
+});
+
+test('a real write: a state that a regex only tests is not written', () => {
+  const closes = (command) => closedByShell([command], WORD);
+  // A script that rewrites the date cell of the rows it picks, told by `pick`.
+  const redate = (pick, change = "l.replace(/2026-01-01;/,'2026-01-01 09:29;')") => `node -e "const fs=require('fs');const P='STATUS.md';let t=fs.readFileSync(P,'utf8');t=t.split('\\n').map(l=>/^\\| T1 /.test(l)&&${pick}?${change}:l).join('\\n');fs.writeFileSync(P,t)"`;
+  for (const pick of ['/\\| done \\|/.test(l)', '/\\| done \\|/i.exec(l)', 'l.match(/\\| done \\|/)', 'l.search(/\\| done \\|/)>0']) {
+    assert.equal(closes(redate(pick)), false, pick);
+  }
+  // The state written beside such a test still counts.
+  assert.equal(closes(redate('/\\| pending \\|/.test(l)', "l.replace(/\\| pending \\|/,'| done |')")), true);
+  assert.equal(closes(redate('/\\| done \\|/.test(l)', "'| T1 | done |'")), true);
+});
+
+test('a real write: a script counts only when the file it writes is the board, as far as the text says', () => {
+  const closes = (command) => closedByShell([command], WORD);
+  const run = (code) => `cat > x.mjs <<'EOF'\n${code}\nEOF\nnode x.mjs STATUS.md`;
+  for (const code of [
+    "const [board] = process.argv.slice(2);\nfs.writeFileSync(board, '| T1 | done |');",
+    "const p = `${dir}/STATUS.md`;\nfs.writeFileSync(p, '| T1 | done |');",
+    "const edit = (file, change) => fs.writeFileSync(file, change(fs.readFileSync(file, 'utf8')));\nedit('STATUS.md', (t) => '| T1 | done |');",
+    "const B = path.join(dir, 'STATUS.md');\nfunction put(file, text) { fs.writeFileSync(file, text); }\nput(B, '| T1 | done |');",
+    // A name given a second value later keeps the board as one of them.
+    "let p = `${dir}/STATUS.md`;\nfs.writeFileSync(p, '| T1 | done |');\np = 'notes';",
+  ]) assert.equal(closes(run(code)), true, code);
+  for (const code of [
+    // The board is read, and what is written goes somewhere else.
+    "const rows = fs.readFileSync('STATUS.md', 'utf8');\nfs.writeFileSync(out, '| T1 | done |');",
+    "const table = path.join(here, 'OWNERS.tsv');\nconst rows = fs.readFileSync('STATUS.md', 'utf8');\nfs.writeFileSync(table, '| T1 | done |');",
+    "const rows = readRows('STATUS.md');\nfor (const file of files) fs.writeFileSync(file, '| T1 | done |');",
+    "const save = (file, text) => fs.writeFileSync(file, text);\nsave(report, fs.readFileSync('STATUS.md', 'utf8') + '| T1 | done |');",
+  ]) assert.equal(closes(run(code)), false, code);
+  // Data written by the call counts for the script it is given to, not for another one.
+  assert.equal(closes("cat > list.json <<'EOF'\n[{\"id\":\"T1\",\"to\":\"done\"}]\nEOF\nnode notes.mjs other.json; cat STATUS.md"), false);
+});
