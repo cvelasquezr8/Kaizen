@@ -698,7 +698,16 @@ test("31 routing cases cover trigger and no-trigger for each mode, and hub worke
 
 test("32 liveness trigger map has an entry for each mode, shaped like hub-worker's", () => {
   const map = JSON.parse(safeRead("checks/liveness-triggers.json") || "{}");
-  for (const skill of Object.values(SKILLS)) assert.deepEqual(map[`skill:${skill}`], { trigger: "none", evidence: "scan:skill", maxAgeDays: 7 }, skill);
+  for (const skill of Object.values(SKILLS)) {
+    const { class: kind, reason, ...fields } = map[`skill:${skill}`] ?? {};
+    assert.deepEqual(fields, { trigger: "none", evidence: "scan:skill", maxAgeDays: 7 }, skill);
+    // The modes that run only on their own order are idle by design and say why; the everyday mode is neither.
+    if (skill === "hub-worker") assert.deepEqual([kind, reason], [undefined, undefined], skill);
+    else {
+      assert.equal(kind, "idle-by-design", skill);
+      assert.match(reason ?? "", /\S/, skill);
+    }
+  }
 });
 
 test("33 the catalog rows say which account each worker kind runs in", () => {

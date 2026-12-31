@@ -622,8 +622,11 @@ test('close rules text: a README without one of its rules fails', () => {
     failsOnly(run(root((d) => edit(d, readme, (t) => t.replaceAll(`\`${rule}\``, rule)))), `FAIL ${readme} | rule \`${rule}\` | has no row`);
   }
   // the rules of both hooks come from their list, so a new one is asked for with no change of the check
-  for (const [readme, last] of [[CLOSE_README, 'recheck'], [REPORT_README, 'simplify']]) {
-    const added = run(root((d) => edit(d, 'hooks/lib/hook-rules.json', (t) => t.replace(`"${last}"]`, `"${last}", "later-rule"]`))));
+  for (const [readme, hook] of [[CLOSE_README, 'close-check'], [REPORT_README, 'worker-report']]) {
+    const added = run(root((d) => edit(d, 'hooks/lib/hook-rules.json', (t) => {
+      const last = JSON.parse(t)[hook].at(-1);
+      return t.replace(`"${last}"]`, `"${last}", "later-rule"]`);
+    })));
     failsOnly(added, `FAIL ${readme} | rule \`later-rule\` | has no row`);
   }
 });
