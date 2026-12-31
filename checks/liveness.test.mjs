@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { FUTURE } from './schedule.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, 'liveness.mjs');
@@ -1971,4 +1972,53 @@ test('daily job: an unknown job name or a value that is no list of names is UNKN
   const named = Object.entries(shipped()).filter(([, s]) => s.jobs !== undefined);
   assert.deepEqual(named.map(([id, s]) => [id, s.jobs]), [['check:doctor', ['F67']], ['tool:engram-backup', ['F63']]]);
   for (const [, s] of named) for (const job of s.jobs) assert.ok(Object.hasOwn(table, job), job);
+});
+
+// A time further ahead than the scheduler allows for was not written by a clock that can be compared with this one.
+const AHEAD = -days(1);
+
+test('daily job: a job line dated in the future is no run, one within the clock allowance is', async () => {
+  await assertJobCounts();
+  assertNeverRan(await jobRun({ runs: [daily(AHEAD, [['F63', 'ok'], ['F67', 'ok']])] }));
+  assertNeverRan(await jobRun({ runs: [daily(-FUTURE - 1000, [['F63', 'ok'], ['F67', 'ok']])] }));
+  const beside = await jobRun({ runs: [daily(days(2), [['F67', 'ok']]), daily(AHEAD, [['F67', 'ok']])] });
+  assert.equal(lineOf(beside, 'check:doctor'), liveAt('check:doctor', days(2)));
+  const skewed = await jobRun({ runs: [daily(-FUTURE, [['F67', 'ok']])] });
+  assert.equal(lineOf(skewed, 'check:doctor'), liveAt('check:doctor', -FUTURE));
+});
+
+test('own heartbeat: a prompt dated in the future wakes no expired heartbeat and loses no fresh one', async () => {
+  await assertOwnCovers();
+  const ahead = { sa: beatAsked('sa', AHEAD) };
+  const expired = await beatRun(ahead, [['sa', days(30)]]);
+  assert.equal(lineOf(expired, 'mod:item-tasks'), `DORMANT liveness-mod:item-tasks: trigger sa at ${dateOf(AHEAD)} has no run (owner: none)`);
+  const fresh = await beatRun(ahead, [['sa', hours(3)]]);
+  assert.equal(lineOf(fresh, 'mod:item-tasks'), beatLive(hours(3)));
+  const skewed = await beatRun({ sa: beatAsked('sa', -FUTURE) }, [['sa', days(30)]]);
+  assert.equal(lineOf(skewed, 'mod:item-tasks'), beatLive(days(30)));
+});
+
+test('daily job: a read failure does not hide a wrong job name of an idle-by-design entry', async () => {
+  await assertJobCounts();
+  const doctorLine = async (jobs) => {
+    const w = jobWorld({ triggers: JOB_MAP({ class: 'idle-by-design', reason: 'only when asked', jobs }) });
+    unreadableProjects(w);
+    return lineOf(await run(w), 'check:doctor');
+  };
+  assert.equal(await doctorLine(['F67']), 'IDLE-BY-DESIGN liveness-check:doctor: only when asked');
+  assert.match(await doctorLine(['F999']), /^UNKNOWN liveness-check:doctor: job "F999" is not in checks\/schedule\.json/);
+});
+
+test('daily job: a line break in a job name is escaped, so the report line stays one line', async () => {
+  await assertJobCounts();
+  const r = await jobRun({ triggers: JOB_MAP({ jobs: ['F9\r\n9'] }) });
+  assert.equal(lineOf(r, 'check:doctor'), 'UNKNOWN liveness-check:doctor: job "F9\\r\\n9" is not in checks/schedule.json (owner: none)');
+});
+
+test('daily job: an ended job does not hide a recorded failure of a hook', async () => {
+  const triggers = MAP({ 'hook:g1': { trigger: 'none', evidence: 'runs', maxAgeDays: 7, jobs: ['F67'] } });
+  const hookLine = async (logs) => lineOf(await run(world({ comps: ['hook:g1'], triggers, logs: { runs: [daily(days(2), [['F67', 'ok']])], ...logs } })), 'hook:g1');
+  assert.equal(await hookLine({}), liveAt('hook:g1', days(2)));
+  const deny = { time: iso(hours(2)), session: S, guard: 'g1', rule: 'guard-budget', verdict: 'deny', reason: 'over budget' };
+  assert.equal(await hookLine({ guards: [deny] }), `BROKEN liveness-hook:g1: guard-budget deny: "over budget" on ${dateOf(hours(2))} (owner: none)`);
 });

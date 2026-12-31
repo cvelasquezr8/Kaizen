@@ -36,7 +36,7 @@
 //      for a session found in both) starts after its first event, or there is none, so its lines may have rotated away.
 //   R1g a session trigger is covered by the mod heartbeat of its own session in the whole store: the mod writes it when
 //      the session starts, which can be before the window the session is still prompted in. With no heartbeat in the
-//      window, that older one dates the component.
+//      window, that older one dates the component. A prompt dated ahead (see JOBS) reaches no older heartbeat.
 //   D4  an uncovered trigger older than the oldest kept run line (both run files, whole log) cannot be judged for runs
 //      evidence: the log may have rotated its run away, so DORMANT would be a guess. A run within maxAgeDays drops it
 //      (live); without one the component is STALE-TRIGGER, counted apart, and does not fail the check. A missed trigger
@@ -47,7 +47,8 @@
 //      and no failure was kept. A class without a reason or an unknown class stops the check.
 //   JOBS a map entry may name the daily jobs that run the component ("jobs": ["F63"]): a job that a line of the daily
 //      runner, in the run log of either profile, reports as ok or found is a run at the time of that line, beside what
-//      the evidence shows. A name checks/schedule.json does not have, or jobs that is no list of names, is UNKNOWN.
+//      the evidence shows. A job line dated ahead by more than the clock allowance of checks/schedule.mjs is no run.
+//      A name checks/schedule.json does not have, or jobs that is no list of names, is UNKNOWN.
 //   PROFILES the default profile and, when <home>/.claude-worker exists, the worker profile: transcripts, run, guard
 //      and instruction logs, heartbeats and mod data of both, merged by component. A hook failure and a settings matcher
 //      are judged with the settings.json of the profile whose transcript produced the event, and D4 with its log. For a
@@ -80,7 +81,7 @@ import { execFileSync } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { profileHomes, projectsOf, scan } from './liveness-scan.mjs';
-import { loadTable } from './schedule.mjs';
+import { FUTURE, loadTable } from './schedule.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DAY = 864e5;
@@ -365,15 +366,16 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     if (!Array.isArray(spec.jobs) || !spec.jobs.every((j) => typeof j === 'string')) throw mapError('jobs is not a list of job names');
     const table = source('schedule', () => loadTable());
     const unknown = spec.jobs.find((j) => !Object.hasOwn(table, j));
-    if (unknown !== undefined) throw mapError(`job "${unknown}" is not in checks/schedule.json`);
+    if (unknown !== undefined) throw mapError(`job ${JSON.stringify(unknown)} is not in checks/schedule.json`); // no line break reaches the report
     return spec.jobs;
   };
   // Run evidence for one component: rows { _t, session, id }. A job the daily runner ran adds to what its evidence shows.
+  const notAhead = (r) => r._t <= now + FUTURE; // a later time comes from a clock that cannot be compared with this one
   const evidenceRows = (id, spec) => {
+    const names = spec.jobs === undefined ? null : jobsOf(spec); // first: evidence that cannot be read must not hide a wrong name
     const rows = ownRows(id, spec);
-    if (spec.jobs === undefined) return rows;
-    const names = jobsOf(spec);
-    return rows.concat(win(runLogs().flatMap((l) => l.jobRows(names))));
+    if (!names) return rows;
+    return rows.concat(win(runLogs().flatMap((l) => l.jobRows(names))).filter(notAhead));
   };
   const ownRows = (id, spec) => {
     const [kind, arg] = split(spec.evidence);
@@ -593,8 +595,8 @@ export async function liveness({ home = os.homedir(), kaizen = path.resolve(here
     // each prompted session is answered by its own heartbeat, however old, and by no other.
     let answers = rows;
     if (spec.evidence === 'mod-heartbeat' && split(spec.trigger)[0] === 'session') {
-      const prompted = new Set(trig.map((t) => t.session));
-      answers = attempt(() => everyRow().filter((r) => prompted.has(r.session)));
+      const prompted = new Set(trig.filter(notAhead).map((t) => t.session));
+      answers = attempt(() => everyRow().filter((r) => r._t >= sinceMs || prompted.has(r.session)));
       used.push(...answers);
     }
     const missing = trig.length ? uncovered(spec, trig, answers, used) : [];
