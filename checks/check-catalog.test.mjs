@@ -333,7 +333,7 @@ test("every component folder of this repo has its trigger entry", (t) => {
 
 test("the backup tool is in the trigger map and in the README tools line", () => {
   const map = JSON.parse(read("checks/liveness-triggers.json"));
-  assert.deepEqual(map["tool:engram-backup"], { trigger: "none", evidence: "scan:run", maxAgeDays: 7 });
+  assert.deepEqual(map["tool:engram-backup"], { trigger: "none", evidence: "scan:run", maxAgeDays: 7, jobs: ["F63"] });
   assert.match(read("README.md").split(/\r?\n/).find((l) => l.startsWith("| `tools/` |")), /`engram-backup`/);
 });
 

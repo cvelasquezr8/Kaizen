@@ -5,6 +5,7 @@ Older entries: `changelog/2026-12-04.md` (2026-12-04), `changelog/2026-12-05.md`
 
 ## 2026-12-31
 - **a close by shell is seen:** What: the close hook reads which row of which board a shell command writes, and records, with no refusal, a close without its two audit reports or without a memory save after it. Over the real closes of one item it saw 65 of 78 and named none wrongly. Why: boards written by a script were never checked.
+- **liveness without the schedule module:** What: with `checks/schedule.mjs` missing or broken the liveness check and the commands that import it run again, only an entry with `jobs` reads UNKNOWN and no prompt dated ahead counts for an older heartbeat, while run lines read as before; the test of the backup tool expects its `jobs` key. Why: the import ended the whole program, so the weekly report and the surprise audit made no report, and two tests failed.
 
 ## 2026-12-30
 - **git of the guards:** What: the git that the hooks and the risk tier start runs no monitor, hook, filter or diff program that a repository configures, and writes nothing in its work tree; a commit too large to be read is refused with the way out. Why: a repository could run its own commands inside a guard.
